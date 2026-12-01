@@ -19,6 +19,8 @@ var REFRESH_MS = 60000;
 var FETCH_TIMEOUT = 12000;
 var SEARCH_DEBOUNCE = 150;
 var LS_FILTER_CAT = 'portal-filter-cat';
+var LS_FILTER_FREQ = 'portal-freq';
+var LS_CLICKS = 'portal-clicks';
 var LS_FILTER_Q = 'portal-filter-q';
 
 /* ---------------- 状态 ---------------- */
@@ -29,6 +31,7 @@ var state = {
   uptime: {},     // service_id -> {uptime_pct, avg_latency_ms, days:[...]}
   summary: null,
   category: '__ALL__',
+  freq: false,
   query: '',
   busy: false,
   editing: null,  // {id, version} | null
@@ -37,7 +40,7 @@ var state = {
   chipsSig: null  // 分类集合签名（分类集合未变则不重建 chips）
 };
 
-var ST_TEXT = { ONLINE: '在线', OFFLINE: '离线', DEGRADED: '降级', UNKNOWN: '未知' };
+var ST_TEXT = { ONLINE: '在线', OFFLINE: '离线', DEGRADED: '降级', UNKNOWN: '未知', MAINTENANCE: '维护中' };
 
 /* ---------------- 图标白名单（内联 SVG，零外链） ---------------- */
 var ICONS = {
@@ -139,13 +142,27 @@ function saveFilters() {
   try {
     localStorage.setItem(LS_FILTER_CAT, state.category);
     localStorage.setItem(LS_FILTER_Q, state.query);
+    localStorage.setItem(LS_FILTER_FREQ, state.freq ? '1' : '0');
   } catch (e) {}
 }
+/* 常用优先：点击计数与开关（纯本地，不打扰用户） */
+function getClicks() {
+  try { return JSON.parse(localStorage.getItem(LS_CLICKS) || '{}') || {}; } catch (e) { return {}; }
+}
+function bumpClick(id) {
+  try {
+    var c = getClicks();
+    c[id] = (c[id] || 0) + 1;
+    localStorage.setItem(LS_CLICKS, JSON.stringify(c));
+  } catch (e) {}
+}
+
 function loadFilters() {
   try {
     var cat = localStorage.getItem(LS_FILTER_CAT);
     var q = localStorage.getItem(LS_FILTER_Q);
     if (cat) state.category = cat;
+    state.freq = localStorage.getItem(LS_FILTER_FREQ) === '1';
     if (q) {
       state.query = q;
       $search.value = q;  // 恢复搜索词但不自动聚焦
@@ -236,7 +253,7 @@ function paintChips() {
   /* 分类集合（含数量）未变时只同步选中态，避免无谓的 DOM 重建 */
   var sig = state.cards.length + '#' + cats.map(function (k) {
     return k + ':' + counts[k];
-  }).join('|');
+  }).join('|') + '#' + (state.freq ? 'f1' : 'f0');
   if (sig === state.chipsSig && $chips.firstChild) {
     Array.prototype.forEach.call($chips.children, function (b) {
       b.setAttribute('aria-pressed', String(b.getAttribute('data-cat') === state.category));
@@ -263,6 +280,21 @@ function paintChips() {
     frag.appendChild(b);
   }
   addChip('__ALL__', '全部', state.cards.length);
+  (function () {
+    var fb = document.createElement('button');
+    fb.type = 'button';
+    fb.className = 'chip chip--freq';
+    fb.setAttribute('aria-pressed', String(!!state.freq));
+    fb.textContent = '⭐ 常用优先';
+    fb.title = '按你的使用频率排序（点击次数越多越靠前）';
+    fb.addEventListener('click', function () {
+      state.freq = !state.freq;
+      saveFilters();
+      paintChips();
+      renderGrid();
+    });
+    frag.appendChild(fb);
+  })();
   cats.forEach(function (cat) { addChip(cat, cat, counts[cat]); });
   $chips.innerHTML = '';
   $chips.appendChild(frag);
@@ -321,8 +353,9 @@ function buildCard(card) {
   if (!ST_TEXT[st]) st = 'UNKNOWN';
 
   var isOffline = st === 'OFFLINE';
+  var isMaint = st === 'MAINTENANCE';
   var el = document.createElement(isOffline ? 'div' : 'a');
-  el.className = 'card card--' + st.toLowerCase();
+  el.className = 'card card--' + st.toLowerCase() + (isMaint ? ' card--maintenance' : '');
   if (isOffline) {
     el.setAttribute('aria-disabled', 'true');
   } else {
@@ -330,6 +363,8 @@ function buildCard(card) {
     el.target = '_blank';
     el.rel = 'noopener noreferrer';
     el.setAttribute('aria-label', card.name + '，在新标签页打开');
+    /* 常用优先统计：点击即计数（不阻塞跳转） */
+    el.addEventListener('click', function () { bumpClick(card.id); });
   }
 
   // 顶部：图标 + 状态角标
@@ -352,6 +387,14 @@ function buildCard(card) {
   nm.textContent = card.name;
   nm.title = card.name;
   el.appendChild(nm);
+
+  if (card.description) {
+    var desc = document.createElement('div');
+    desc.className = 'card__desc';
+    desc.textContent = card.description;
+    desc.title = card.description;
+    el.appendChild(desc);
+  }
 
   var addr = document.createElement('div');
   addr.className = 'card__addr';
@@ -378,7 +421,7 @@ function buildCard(card) {
     var latCls = h.latency_ms < 500 ? 'good' : (h.latency_ms < 2000 ? '' : 'slow');
     if (latCls) lat.classList.add(latCls);
   } else {
-    lat.textContent = isOffline ? '不可达' : '—';
+    lat.textContent = isMaint ? '维护中' : (isOffline ? '不可达' : '—');
   }
   meta.appendChild(lat);
   var ts = document.createElement('span');
@@ -400,6 +443,13 @@ function renderGrid() {
            (c.url || '').toLowerCase().indexOf(q) >= 0 ||
            (c.category || '').toLowerCase().indexOf(q) >= 0;
   });
+
+  if (state.freq) {
+    var clicks = getClicks();
+    list = list.slice().sort(function (a, b) {
+      return (clicks[b.id] || 0) - (clicks[a.id] || 0) || ((a.order || 0) - (b.order || 0));
+    });
+  }
 
   $grid.innerHTML = '';
   if (!list.length) {
@@ -557,6 +607,8 @@ function resetForm() {
   $('f-port').value = '';
   $('f-order').value = 0;
   $('f-status').value = 'ACTIVE';
+  $('f-desc').value = '';
+  $('f-maint').checked = false;
   $('btn-save').textContent = '新增卡片';
   $('btn-cancel-edit').hidden = true;
 }
@@ -570,6 +622,8 @@ function startEdit(card) {
   $('f-port').value = card.port || '';
   $('f-order').value = card.order != null ? card.order : 0;
   $('f-status').value = card.status || 'ACTIVE';
+  $('f-desc').value = card.description || '';
+  $('f-maint').checked = !!card.maintenance;
   $('btn-save').textContent = '保存修改';
   $('btn-cancel-edit').hidden = false;
   $('f-name').focus();
@@ -592,6 +646,7 @@ function renderManageList() {
       '<div class="mrow__main">' +
         '<div class="mrow__name">' + esc(c.name) +
           (c.status === 'DISABLED' ? '<span class="off">停用</span>' : '') +
+          (c.maintenance ? '<span class="maint">维护中</span>' : '') +
         '</div>' +
         '<div class="mrow__url" title="' + esc(c.url) + '">' + esc(hostOf(c.url)) + '</div>' +
       '</div>' +
@@ -602,6 +657,8 @@ function renderManageList() {
             ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/></svg>'
             : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>') +
         '</button>' +
+        '<button class="iconbtn" type="button" data-act="maint" title="' + (c.maintenance ? '结束维护' : '设为维护') + '">' +
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a3.5 3.5 0 0 0 4.6 4.6L21 13l-8 8-2.1-2.1a3.5 3.5 0 0 0-4.6-4.6L4 12l8-8z"/></svg></button>' +
         '<button class="iconbtn" type="button" data-act="del" title="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/></svg></button>' +
       '</div>';
 
@@ -628,6 +685,15 @@ function renderManageList() {
         body: JSON.stringify({ status: next, version: c.version })
       }).then(function () {
         toast(next === 'ACTIVE' ? '已启用「' + c.name + '」' : '已停用「' + c.name + '」', 'ok');
+        reloadAll();
+      }).catch(function (e) { toast('操作失败：' + e.message, 'err'); });
+    });
+    li.querySelector('[data-act="maint"]').addEventListener('click', function () {
+      api(API.cards + '/' + c.id, {
+        method: 'PUT',
+        body: JSON.stringify({ maintenance: !c.maintenance, version: c.version })
+      }).then(function () {
+        toast(!c.maintenance ? '「' + c.name + '」已进入维护模式' : '「' + c.name + '」已恢复探测', 'ok');
         reloadAll();
       }).catch(function (e) { toast('操作失败：' + e.message, 'err'); });
     });
@@ -736,6 +802,8 @@ function submitForm(ev) {
     url: $('f-url').value.trim(),
     icon: $('f-icon').value,
     category: $('f-category').value.trim(),
+    description: $('f-desc').value.trim(),
+    maintenance: $('f-maint').checked,
     port: $('f-port').value.trim(),
     order: parseInt($('f-order').value, 10) || 0,
     status: $('f-status').value

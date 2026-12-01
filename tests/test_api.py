@@ -343,3 +343,48 @@ def test_api_token_required(client, monkeypatch):
         "biz_id": "no-token-" + uuid.uuid4().hex[:8],
     })
     assert r.status_code == 201, r.text
+
+def test_maintenance_mode_and_description(client, fake_probe):
+    """维护模式：暂停探测、卡片仍存在、汇总单独计数；description 可读写。"""
+    biz = "maint-" + uuid.uuid4().hex[:8]
+    payload = {
+        "name": "维护测试服务", "url": "http://192.168.1.99:9999", "biz_id": biz,
+        "description": "这是一个测试服务", "maintenance": True, "category": "测试",
+    }
+    r = client.post("/api/v1/service-cards", json=payload)
+    assert r.status_code == 201, r.text
+    card = r.json()["data"]
+    assert card["description"] == "这是一个测试服务"
+    assert card["maintenance"] is True
+
+    # 采集时跳过维护卡
+    fake_probe("ONLINE", 5)
+    res = client.post("/api/v1/health/collect").json()
+    assert biz not in (res.get("data") or {}), "维护中的服务不应被探测"
+
+    # 快照中显示 MAINTENANCE
+    rows = {x["service_id"]: x for x in client.get("/api/v1/health/snapshot").json()["data"]}
+    assert rows[biz]["status"] == "MAINTENANCE"
+    assert rows[biz]["latency_ms"] is None
+
+    # 汇总单独计数，各状态之和等于总数
+    s = client.get("/api/v1/health/summary").json()["data"]
+    assert s["maintenance"] >= 1
+    assert s["total"] == s["online"] + s["degraded"] + s["offline"] + s["unknown"] + s["maintenance"]
+
+    # 关闭维护 → 恢复探测；同时更新说明
+    r = client.put(
+        f"/api/v1/service-cards/{card['id']}",
+        json={"maintenance": False, "description": "恢复正常", "version": card["version"]},
+    )
+    assert r.status_code == 200
+    body = r.json()["data"]
+    assert body["maintenance"] is False
+    assert body["description"] == "恢复正常"
+
+    client.post("/api/v1/health/collect")
+    rows = {x["service_id"]: x for x in client.get("/api/v1/health/snapshot").json()["data"]}
+    assert rows[biz]["status"] == "ONLINE"
+    assert rows[biz]["latency_ms"] == 5
+
+    client.delete(f"/api/v1/service-cards/{card['id']}")

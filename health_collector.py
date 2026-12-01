@@ -132,7 +132,7 @@ class HealthCollector:
             conn.execute("PRAGMA journal_mode=WAL")
             cards = conn.execute(
                 "SELECT id, biz_id, name, url FROM t_service_card "
-                "WHERE deleted=0 AND status='ACTIVE' ORDER BY sort_order"
+                "WHERE deleted=0 AND status='ACTIVE' AND maintenance=0 ORDER BY sort_order"
             ).fetchall()
             if not cards:
                 self.last_result = {}

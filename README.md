@@ -22,11 +22,13 @@
 
 | 模块 | 能力 |
 |---|---|
-| 服务卡片 | 图标 / 名称 / 分类 / 端口 / 排序；点击直链跳转；离线卡片置灰禁点 |
+| 服务卡片 | 图标 / 名称 / **用途说明** / 分类 / 端口 / 排序；点击直链跳转；离线卡片置灰禁点 |
 | 健康监控 | 60s 一轮**并行**主动探测（ONLINE / DEGRADED / OFFLINE），角标实时回显 |
 | 可用率 | 每张卡片 7 天心跳条 + uptime%，支持 `GET /api/v1/uptime?days=90` 任意窗口 |
 | 历史趋势 | `GET /api/v1/health/history/{service_id}?hours=1..168`，分桶降采样 ≤120 点 |
 | 卡片管理 | 页内弹窗增 / 改 / 删（软删）/ 启停；桌面端拖拽排序；乐观锁防并发覆盖 |
+| 维护模式 | 单张卡片暂停探测（重启/升级服务时不出假红色离线），卡片仍可点击 |
+| 常用优先 | 记录点击次数，一键按使用频率排序（纯本地，不上报） |
 | 搜索与分类 | `/` 聚焦搜索；分类 Chips；回车直达第一个在线结果；筛选条件跨刷新记忆 |
 | PWA | 可添加到手机主屏；离线时回退缓存壳，健康数据不缓存（Service Worker 需 HTTPS 或 localhost / 127.0.0.1） |
 | 交互反馈 | 离线 / 恢复 Toast；60s 自动刷新，回到前台立即刷新 |
@@ -61,7 +63,7 @@
 
 | 表 | 说明 | 保留 |
 |---|---|---|
-| `t_service_card` | 服务卡片：软删（`deleted`）、乐观锁（`version`）、分类、排序 | 永久 |
+| `t_service_card` | 服务卡片：软删（`deleted`）、乐观锁（`version`）、分类、用途说明、维护标记、排序 | 永久 |
 | `t_health_snapshot` | 原始健康快照（一轮一行/服务） | 7 天 |
 | `t_health_daily` | 日聚合：探测数 / 在线 / 降级 / 离线 / 平均延迟 | 90 天 |
 
@@ -76,11 +78,11 @@
 | GET | `/api/v1/meta` | 版本 / DB 体积 / 数据量 / 采集器状态 |
 | GET | `/api/v1/service-cards` | 卡片列表（`include_disabled=true` 含停用） |
 | POST | `/api/v1/service-cards` | 新建卡片（`biz_id` 唯一，冲突 409；成功 201） |
-| PUT | `/api/v1/service-cards/{card_id}` | 更新（带 `version` 乐观锁，冲突 409） |
+| PUT | `/api/v1/service-cards/{card_id}` | 更新（带 `version` 乐观锁，冲突 409；支持 `description` / `maintenance`） |
 | DELETE | `/api/v1/service-cards/{card_id}` | 软删除 |
 | GET | `/api/v1/health/snapshot` | 每服务最新状态（`live=true` 绕过落库实时探测） |
 | GET | `/api/v1/health/history/{service_id}?hours=24` | 近 N 小时趋势（1–168）：分桶降采样 ≤120 点，桶内取最差状态；无数据返回空列表 |
-| GET | `/api/v1/health/summary` | 状态汇总 + 总体判定（HEALTHY/WARNING/CRITICAL） |
+| GET | `/api/v1/health/summary` | 状态汇总（含 `maintenance` 计数）+ 总体判定（HEALTHY/WARNING/CRITICAL） |
 | GET | `/api/v1/uptime?days=7` | 每服务按天可用率（1–90 天） |
 | POST | `/api/v1/health/collect` | 手动触发一轮采集 |
 | GET | `/api/v1/health/collector` | 采集器运行状态 |

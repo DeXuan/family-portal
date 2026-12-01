@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from health_collector import HealthCollector, probe_url, PROBE_INTERVAL, RAW_RETENTION_DAYS, DAILY_RETENTION_DAYS
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 # ============================================================
 # 配置（环境变量由 systemd EnvironmentFile 注入，见 deploy/env.example）
@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS t_service_card (
   icon TEXT NOT NULL,
   port TEXT,
   category TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  maintenance INTEGER NOT NULL DEFAULT 0,
   sort_order INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'ACTIVE',
   version INTEGER NOT NULL DEFAULT 0,
@@ -150,6 +152,21 @@ CATEGORY_BY_BIZ = {
 }
 
 
+# 预置服务的用途说明（家庭易读，migrate 时仅补空值）
+DESCRIPTION_BY_BIZ = {
+    "searxng": "聚合搜索，无广告无追踪",
+    "adguard": "全家设备 DNS 去广告",
+    "gatus": "服务健康监控看板",
+    "openwrt": "软路由管理后台",
+    "uptime-kuma": "网站/服务可用性监控",
+    "homeassistant": "智能家居控制中心",
+    "glance": "信息聚合看板",
+    "homepage": "服务导航面板",
+    "speedtest": "定时测速记录",
+    "mihomo": "代理与分流面板",
+}
+
+
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -172,6 +189,19 @@ def migrate() -> None:
         if "category" not in cols:
             conn.execute("ALTER TABLE t_service_card ADD COLUMN category TEXT NOT NULL DEFAULT ''")
             log.info("migrated: added t_service_card.category")
+        if "description" not in cols:
+            conn.execute("ALTER TABLE t_service_card ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+            log.info("migrated: added t_service_card.description")
+        if "maintenance" not in cols:
+            conn.execute("ALTER TABLE t_service_card ADD COLUMN maintenance INTEGER NOT NULL DEFAULT 0")
+            log.info("migrated: added t_service_card.maintenance")
+
+        # 用途说明回填（仅补空值）
+        for biz_id, desc in DESCRIPTION_BY_BIZ.items():
+            conn.execute(
+                "UPDATE t_service_card SET description=? WHERE biz_id=? AND (description IS NULL OR description='')",
+                (desc, biz_id),
+            )
 
         # 分类回填（仅补空值，不覆盖用户自定义）
         for biz_id, cat in CATEGORY_BY_BIZ.items():
@@ -271,6 +301,8 @@ class ServiceCardCreateRequest(BaseModel):
     icon: str = Field(default="grid", description="图标标识（见前端 ICONS 白名单）")
     port: str = Field(default="", description="服务端口")
     category: str = Field(default="", max_length=20, description="分类")
+    description: str = Field(default="", max_length=100, description="用途说明（一行）")
+    maintenance: bool = Field(default=False, description="维护模式：暂停探测，卡片仍可点击")
     order: int = Field(default=0, description="卡片排序")
     biz_id: Optional[str] = Field(default=None, description="外部业务唯一标识")
     biz_fields: dict = Field(default_factory=dict, description="扩展字段")
@@ -287,6 +319,8 @@ class ServiceCardUpdateRequest(BaseModel):
     icon: Optional[str] = None
     port: Optional[str] = None
     category: Optional[str] = Field(default=None, max_length=20)
+    description: Optional[str] = Field(default=None, max_length=100)
+    maintenance: Optional[bool] = None
     order: Optional[int] = None
     status: Optional[str] = None
     version: Optional[int] = Field(default=None, description="乐观锁版本")
@@ -308,6 +342,8 @@ def row_to_vo(r: sqlite3.Row) -> dict:
         "icon": r["icon"],
         "port": r["port"],
         "category": r["category"],
+        "description": r["description"],
+        "maintenance": bool(r["maintenance"]),
         "order": r["sort_order"],
         "status": r["status"],
         "version": r["version"],
@@ -424,9 +460,10 @@ def create_card(req: ServiceCardCreateRequest) -> dict:
                 raise HTTPException(status_code=409, detail=f"biz_id 已存在: {req.biz_id}")
         try:
             conn.execute(
-                "INSERT INTO t_service_card (id,biz_id,name,url,icon,port,category,sort_order,status,version,created_by,updated_by) "
-                "VALUES (?,?,?,?,?,?,?,?,'ACTIVE',0,'api','api')",
-                (new_id, req.biz_id, req.name, req.url, req.icon, req.port, req.category, req.order),
+                "INSERT INTO t_service_card (id,biz_id,name,url,icon,port,category,description,maintenance,sort_order,status,version,created_by,updated_by) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,'ACTIVE',0,'api','api')",
+                (new_id, req.biz_id, req.name, req.url, req.icon, req.port, req.category,
+                 req.description, int(req.maintenance), req.order),
             )
         except sqlite3.IntegrityError as ex:
             raise HTTPException(status_code=409, detail=str(ex))
@@ -452,6 +489,8 @@ def update_card(card_id: str, req: ServiceCardUpdateRequest) -> dict:
         if req.icon is not None:     sets.append("icon=?");       vals.append(req.icon)
         if req.port is not None:     sets.append("port=?");       vals.append(req.port)
         if req.category is not None: sets.append("category=?");   vals.append(req.category)
+        if req.description is not None: sets.append("description=?"); vals.append(req.description)
+        if req.maintenance is not None: sets.append("maintenance=?"); vals.append(int(req.maintenance))
         if req.order is not None:    sets.append("sort_order=?"); vals.append(req.order)
         if req.status is not None:
             if req.status not in ("ACTIVE", "DISABLED"):
@@ -496,43 +535,48 @@ def health_snapshot(live: bool = Query(default=False, description="true=实时�
     """
     with get_conn() as conn:
         rows = conn.execute(sql).fetchall()
+        maint = conn.execute(
+            "SELECT biz_id, id FROM t_service_card "
+            "WHERE deleted=0 AND status='ACTIVE' AND maintenance=1"
+        ).fetchall()
 
-    if not rows:
+    if not rows and not maint:
         return _live_probe()
 
-    return {
-        "code": 0,
-        "message": "success",
-        "data": [
-            {
-                "service_id": r["service_id"],
-                "status": r["status"],
-                "latency_ms": r["latency_ms"],
-                "checked_at": r["checked_at"],
-            }
-            for r in rows
-        ],
-        "total": len(rows),
-    }
+    maint_keys = {m["biz_id"] or m["id"] for m in maint}
+    data = [
+        {
+            "service_id": r["service_id"],
+            "status": r["status"],
+            "latency_ms": r["latency_ms"],
+            "checked_at": r["checked_at"],
+        }
+        for r in rows if r["service_id"] not in maint_keys
+    ]
+    now = utcnow()
+    data.extend(
+        {"service_id": k, "status": "MAINTENANCE", "latency_ms": None, "checked_at": now}
+        for k in sorted(maint_keys)
+    )
+    return {"code": 0, "message": "success", "data": data, "total": len(data)}
 
 
 def _live_probe() -> dict:
     """实时探测所有启用卡片（不落库）。"""
     with get_conn() as conn:
         cards = conn.execute(
-            "SELECT id, biz_id, name, url FROM t_service_card "
+            "SELECT id, biz_id, name, url, maintenance FROM t_service_card "
             "WHERE deleted=0 AND status='ACTIVE' ORDER BY sort_order"
         ).fetchall()
     out = []
     now = utcnow()
     for c in cards:
+        key = c["biz_id"] or c["id"]
+        if c["maintenance"]:
+            out.append({"service_id": key, "status": "MAINTENANCE", "latency_ms": None, "checked_at": now})
+            continue
         st, ms = probe_url(c["url"])
-        out.append({
-            "service_id": c["biz_id"] or c["id"],
-            "status": st,
-            "latency_ms": ms,
-            "checked_at": now,
-        })
+        out.append({"service_id": key, "status": st, "latency_ms": ms, "checked_at": now})
     return {"code": 0, "message": "success", "data": out, "total": len(out), "live": True}
 
 
@@ -633,7 +677,7 @@ def health_summary() -> dict:
     """健康汇总：总数/各状态计数 + 总体判定（HEALTHY / WARNING / CRITICAL）。"""
     with get_conn() as conn:
         cards = conn.execute(
-            "SELECT biz_id, id FROM t_service_card WHERE deleted=0 AND status='ACTIVE'"
+            "SELECT biz_id, id, maintenance FROM t_service_card WHERE deleted=0 AND status='ACTIVE'"
         ).fetchall()
         rows = conn.execute(
             """
@@ -647,11 +691,14 @@ def health_summary() -> dict:
         ).fetchall()
 
     latest = {r["service_id"]: r["status"] for r in rows}
-    counts = {"ONLINE": 0, "DEGRADED": 0, "OFFLINE": 0, "UNKNOWN": 0}
+    counts = {"ONLINE": 0, "DEGRADED": 0, "OFFLINE": 0, "UNKNOWN": 0, "MAINTENANCE": 0}
     for c in cards:
+        if c["maintenance"]:
+            counts["MAINTENANCE"] += 1
+            continue
         key = c["biz_id"] or c["id"]
         st = latest.get(key, "UNKNOWN")
-        if st not in counts:
+        if st == "MAINTENANCE" or st not in counts:
             st = "UNKNOWN"
         counts[st] += 1
 
@@ -674,6 +721,7 @@ def health_summary() -> dict:
             "degraded": counts["DEGRADED"],
             "offline": counts["OFFLINE"],
             "unknown": counts["UNKNOWN"],
+            "maintenance": counts["MAINTENANCE"],
             "overall": overall,
             "generated_at": utcnow(),
         },

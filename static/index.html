@@ -119,6 +119,9 @@
           <label class="form__wide">URL *<input id="f-url" required placeholder="http://192.168.1.93:6800" inputmode="url"></label>
         </div>
         <div class="form__row">
+          <label class="form__wide">用途说明<input id="f-desc" maxlength="100" placeholder="一句话说明这个服务是干什么的（家人也能看懂）"></label>
+        </div>
+        <div class="form__row">
           <label>图标
             <select id="f-icon"></select>
           </label>
@@ -130,6 +133,7 @@
               <option value="DISABLED">停用</option>
             </select>
           </label>
+          <label class="form__check"><input id="f-maint" type="checkbox"> 维护中（暂停探测）</label>
         </div>
         <input id="f-id" type="hidden">
         <input id="f-version" type="hidden">
