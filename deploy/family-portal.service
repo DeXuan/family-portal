@@ -1,0 +1,25 @@
+[Unit]
+Description=Family Portal - 家庭服务统一门户 (FastAPI)
+Documentation=https://github.com/DeXuan/family-portal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/family-portal
+EnvironmentFile=/etc/family-portal/env
+# 建议使用独立 venv（示例路径，按实际修改）
+ExecStart=/opt/family-portal/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8001 --workers 1 --log-level info
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/family-portal/stdout.log
+StandardError=append:/var/log/family-portal/stderr.log
+
+# 安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/log/family-portal /mnt/fast/home-portal
+
+[Install]
+WantedBy=multi-user.target

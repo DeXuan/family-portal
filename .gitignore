@@ -1,0 +1,25 @@
+# 运行时数据
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 部署/备份产物
+backups/
+*.bak
+*.orig

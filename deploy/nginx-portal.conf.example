@@ -1,0 +1,68 @@
+# ============================================================
+# family-portal nginx 站点配置示例（脱敏版）
+# 安装到 /etc/nginx/sites-available/home-portal 后启用
+#
+# 认证说明：门户本身不内置账号体系，统一由 nginx Basic Auth 保护。
+#   生成口令文件：htpasswd -c /etc/nginx/.htpasswd-portal yourname
+#   （没有 htpasswd 可用：openssl passwd -apr1 生成后手工写入）
+# ============================================================
+
+server {
+    listen 80;
+    server_name _;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name _;
+
+    ssl_certificate     /etc/nginx/ssl/server.crt;
+    ssl_certificate_key /etc/nginx/ssl/server.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    # 前端静态资源
+    root /mnt/fast/home-portal/static;
+    index index.html;
+
+    access_log /var/log/nginx/home-portal.access.log;
+    error_log  /var/log/nginx/home-portal.error.log warn;
+
+    # ---------- 统一网关认证 ----------
+    auth_basic           "Family Portal";
+    auth_basic_user_file /etc/nginx/.htpasswd-portal;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "no-referrer-when-downgrade" always;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    # 存活探针（不鉴权，供外部监控）
+    location = /healthz {
+        auth_basic off;
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # 后端 API 反代
+    location /api/ {
+        proxy_pass http://127.0.0.1:8001;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+        proxy_connect_timeout 5s;
+        add_header Cache-Control "no-store" always;
+    }
+
+    location ~ /\. {
+        deny all;
+    }
+}

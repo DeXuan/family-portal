@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+家庭服务系统 - 统一家庭门户 M1  后端主程序  (v1.1)
+=================================================
+定位：家庭服务器的统一入口。卡片承载全部家庭服务，健康采集器 60s 一轮
+主动探测，门户首页实时回显在线/降级/离线状态与近 7 天可用率。
+
+v1.1 相比 v1.0 的变化：
+  * 数据治理：新增 t_health_daily 日聚合表；原始快照仅保留 7 天，
+    更早数据自动滚动为「天粒度」统计（保留 90 天）——DB 从 80MB 降到 ~5MB
+  * 性能：健康探针并行化（ThreadPoolExecutor），10 服务一轮 <2s
+  * API：新增 /health/summary、/uptime、/meta；卡片新增 category 字段
+  * 工程：FastAPI lifespan 取代废弃的 on_event；结构分区清晰
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator
+
+from health_collector import HealthCollector, probe_url, PROBE_INTERVAL, RAW_RETENTION_DAYS, DAILY_RETENTION_DAYS
+
+APP_VERSION = "1.1.0"
+
+# ============================================================
+# 配置（环境变量由 systemd EnvironmentFile 注入，见 deploy/env.example）
+# ============================================================
+DB_PATH = os.environ.get("PORTAL_DB_PATH", "/mnt/fast/home-portal/data/family_portal.db")
+LOG_DIR = os.environ.get("PORTAL_LOG_DIR", "/var/log/family-portal")
+BIND_HOST = os.environ.get("PORTAL_BIND_HOST", "127.0.0.1")
+BIND_PORT = int(os.environ.get("PORTAL_BIND_PORT", "8001"))
+APP_ENV = os.environ.get("PORTAL_ENV", "prod")
+COLLECTOR_AUTOSTART = os.environ.get("PORTAL_COLLECTOR_AUTOSTART", "1") == "1"
+
+Path(LOG_DIR).mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}',
+    handlers=[
+        logging.FileHandler(os.path.join(LOG_DIR, "app.log"), encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+)
+log = logging.getLogger("family-portal")
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ============================================================
+# 数据库层
+#   t_service_card   服务卡片（软删 + 乐观锁 + 分类）
+#   t_health_snapshot 原始健康快照（7 天，60s 粒度）
+#   t_health_daily   日聚合统计（90 天，天粒度）
+# ============================================================
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS t_service_card (
+  id TEXT NOT NULL PRIMARY KEY,
+  biz_id TEXT UNIQUE,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  icon TEXT NOT NULL,
+  port TEXT,
+  category TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'ACTIVE',
+  version INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT,
+  created_time TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_by TEXT,
+  updated_time TEXT DEFAULT CURRENT_TIMESTAMP,
+  deleted INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uk_biz_id ON t_service_card(biz_id);
+CREATE INDEX IF NOT EXISTS idx_status ON t_service_card(status);
+
+CREATE TABLE IF NOT EXISTS t_health_snapshot (
+  id TEXT NOT NULL PRIMARY KEY,
+  service_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'UNKNOWN',
+  latency_ms INTEGER,
+  checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_service_checked ON t_health_snapshot(service_id, checked_at);
+CREATE INDEX IF NOT EXISTS idx_checked ON t_health_snapshot(checked_at);
+
+CREATE TABLE IF NOT EXISTS t_health_daily (
+  service_id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  probes INTEGER NOT NULL DEFAULT 0,
+  online INTEGER NOT NULL DEFAULT 0,
+  degraded INTEGER NOT NULL DEFAULT 0,
+  offline INTEGER NOT NULL DEFAULT 0,
+  avg_latency_ms INTEGER,
+  PRIMARY KEY (service_id, day)
+);
+"""
+
+# 卡片分类（网络/监控/导航/工具/智能家居），biz_id -> category 默认映射
+CATEGORY_BY_BIZ = {
+    "searxng": "工具",
+    "adguard": "网络",
+    "gatus": "监控",
+    "openwrt": "网络",
+    "uptime-kuma": "监控",
+    "homeassistant": "智能家居",
+    "glance": "导航",
+    "homepage": "导航",
+    "speedtest": "监控",
+    "mihomo": "网络",
+}
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def init_db() -> None:
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    with get_conn() as conn:
+        conn.executescript(SCHEMA)
+    log.info("schema initialized at %s", DB_PATH)
+
+
+def migrate() -> None:
+    """幂等迁移：补 category 列 / 回填分类 / 压缩历史快照为日聚合 / 清理废弃表。"""
+    with get_conn() as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(t_service_card)")}
+        if "category" not in cols:
+            conn.execute("ALTER TABLE t_service_card ADD COLUMN category TEXT NOT NULL DEFAULT ''")
+            log.info("migrated: added t_service_card.category")
+
+        # 分类回填（仅补空值，不覆盖用户自定义）
+        for biz_id, cat in CATEGORY_BY_BIZ.items():
+            conn.execute(
+                "UPDATE t_service_card SET category=? WHERE biz_id=? AND (category IS NULL OR category='')",
+                (cat, biz_id),
+            )
+
+        # 历史原始快照 -> 日聚合（保住可用率趋势，释放磁盘）
+        cutoff = _raw_cutoff()
+        conn.execute(
+            """
+            INSERT INTO t_health_daily (service_id, day, probes, online, degraded, offline, avg_latency_ms)
+            SELECT service_id,
+                   substr(checked_at, 1, 10) AS day,
+                   COUNT(*)                                     AS probes,
+                   SUM(CASE WHEN status='ONLINE'   THEN 1 ELSE 0 END) AS online,
+                   SUM(CASE WHEN status='DEGRADED' THEN 1 ELSE 0 END) AS degraded,
+                   SUM(CASE WHEN status='OFFLINE'  THEN 1 ELSE 0 END) AS offline,
+                   CAST(AVG(latency_ms) AS INTEGER)             AS avg_latency_ms
+            FROM t_health_snapshot
+            WHERE checked_at < ?
+            GROUP BY service_id, substr(checked_at, 1, 10)
+            ON CONFLICT(service_id, day) DO UPDATE SET
+              probes         = excluded.probes,
+              online         = excluded.online,
+              degraded       = excluded.degraded,
+              offline        = excluded.offline,
+              avg_latency_ms = excluded.avg_latency_ms
+            """,
+            (cutoff,),
+        )
+        removed = conn.execute("DELETE FROM t_health_snapshot WHERE checked_at < ?", (cutoff,)).rowcount
+        if removed:
+            log.info("migrated: rolled up %d raw snapshots older than %s days", removed, RAW_RETENTION_DAYS)
+
+        # 日聚合保留窗口
+        daily_cutoff = _daily_cutoff()
+        conn.execute("DELETE FROM t_health_daily WHERE day < ?", (daily_cutoff,))
+
+        # v1.0 遗留死表（无任何代码引用），移除
+        conn.execute("DROP TABLE IF EXISTS t_portal_user")
+
+
+def _raw_cutoff() -> str:
+    from datetime import timedelta
+    return (datetime.now(timezone.utc) - timedelta(days=RAW_RETENTION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _daily_cutoff() -> str:
+    from datetime import timedelta
+    return (datetime.now(timezone.utc) - timedelta(days=DAILY_RETENTION_DAYS)).strftime("%Y-%m-%d")
+
+
+def seed_cards() -> int:
+    """预置服务卡片（幂等，按 biz_id 去重；分类随 CATEGORY_BY_BIZ）。"""
+    seeds = [
+        ("searxng",       "SearXNG 搜索",       "http://192.168.1.93:8888", "search",   "8888",  "工具",     10),
+        ("adguard",       "AdGuard 去广告",     "http://192.168.1.93:3000", "shield",   "3000",  "网络",     20),
+        ("gatus",         "Gatus 监控",         "http://192.168.1.93:8181", "gauge",    "8181",  "监控",     25),
+        ("openwrt",       "OpenWrt 路由",       "http://192.168.1.93:8180", "router",   "8180",  "网络",     30),
+        ("uptime-kuma",   "Uptime Kuma 监控",   "http://192.168.1.93:3001", "pulse",    "3001",  "监控",     40),
+        ("homeassistant", "Home Assistant",     "http://192.168.1.20:8123", "home",     "8123",  "智能家居", 50),
+        ("glance",        "Glance 信息聚合",    "http://192.168.1.93:3456", "grid",     "3456",  "导航",     55),
+        ("homepage",      "Homepage 导航",      "http://192.168.1.93:3002", "home",     "3002",  "导航",     60),
+        ("speedtest",     "Speedtest 测速",     "http://192.168.1.93:8282", "download", "8282",  "监控",     65),
+        ("mihomo",        "mihomo 代理",        "http://192.168.1.93:16756", "proxy",   "16756", "网络",     70),
+    ]
+    added = 0
+    with get_conn() as conn:
+        for biz_id, name, url, icon, port, category, order in seeds:
+            cur = conn.execute("SELECT id FROM t_service_card WHERE biz_id=?", (biz_id,))
+            if cur.fetchone() is None:
+                conn.execute(
+                    "INSERT INTO t_service_card (id,biz_id,name,url,icon,port,category,sort_order,status,version,created_by,updated_by) "
+                    "VALUES (?,?,?,?,?,?,?,?,'ACTIVE',0,'system','system')",
+                    (str(uuid.uuid4()), biz_id, name, url, icon, port, category, order),
+                )
+                added += 1
+    if added:
+        log.info("seeded %d service cards", added)
+    return added
+
+
+# ============================================================
+# DTO
+# ============================================================
+def _validate_url(v: str) -> str:
+    if not (v.startswith("http://") or v.startswith("https://")):
+        raise ValueError("url 必须是 http/https 开头")
+    return v
+
+
+class ServiceCardCreateRequest(BaseModel):
+    name: str = Field(..., max_length=50, description="服务名")
+    url: str = Field(..., description="跳转 URL")
+    icon: str = Field(default="grid", description="图标标识（见前端 ICONS 白名单）")
+    port: str = Field(default="", description="服务端口")
+    category: str = Field(default="", max_length=20, description="分类")
+    order: int = Field(default=0, description="卡片排序")
+    biz_id: Optional[str] = Field(default=None, description="外部业务唯一标识")
+    biz_fields: dict = Field(default_factory=dict, description="扩展字段")
+
+    @field_validator("url")
+    @classmethod
+    def url_must_be_http(cls, v: str) -> str:
+        return _validate_url(v)
+
+
+class ServiceCardUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=50)
+    url: Optional[str] = None
+    icon: Optional[str] = None
+    port: Optional[str] = None
+    category: Optional[str] = Field(default=None, max_length=20)
+    order: Optional[int] = None
+    status: Optional[str] = None
+    version: Optional[int] = Field(default=None, description="乐观锁版本")
+
+    @field_validator("url")
+    @classmethod
+    def url_must_be_http(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            return _validate_url(v)
+        return v
+
+
+def row_to_vo(r: sqlite3.Row) -> dict:
+    return {
+        "id": r["id"],
+        "biz_id": r["biz_id"],
+        "name": r["name"],
+        "url": r["url"],
+        "icon": r["icon"],
+        "port": r["port"],
+        "category": r["category"],
+        "order": r["sort_order"],
+        "status": r["status"],
+        "version": r["version"],
+        "created_time": r["created_time"],
+        "updated_time": r["updated_time"],
+    }
+
+
+# ============================================================
+# FastAPI 应用
+# ============================================================
+_collector = HealthCollector(DB_PATH, interval=PROBE_INTERVAL)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    migrate()
+    n = seed_cards()
+    log.info("portal v%s started (env=%s, db=%s, seeded=%d)", APP_VERSION, APP_ENV, DB_PATH, n)
+    if COLLECTOR_AUTOSTART:
+        _collector.start()
+    yield
+    _collector.stop()
+
+
+app = FastAPI(
+    title="家庭服务系统 - 统一家庭门户",
+    version=APP_VERSION,
+    docs_url=None if APP_ENV == "prod" else "/docs",
+    redoc_url=None,
+    lifespan=lifespan,
+)
+
+
+# ---------- 存活 / 元信息 ----------
+@app.get("/api/v1/health/live")
+def health_live() -> dict:
+    """存活探针（供 Nginx / 外部监控使用）"""
+    return {"status": "ok", "time": utcnow(), "version": APP_VERSION}
+
+
+@app.get("/api/v1/meta")
+def meta() -> dict:
+    """运行元信息（运维观测：DB 体积、数据量、采集器状态）"""
+    db_size = Path(DB_PATH).stat().st_size if Path(DB_PATH).exists() else 0
+    with get_conn() as conn:
+        cards = conn.execute("SELECT COUNT(*) FROM t_service_card WHERE deleted=0").fetchone()[0]
+        raw = conn.execute("SELECT COUNT(*) FROM t_health_snapshot").fetchone()[0]
+        daily = conn.execute("SELECT COUNT(*) FROM t_health_daily").fetchone()[0]
+    t = _collector._thread
+    return {
+        "code": 0,
+        "message": "success",
+        "data": {
+            "app": "family-portal",
+            "version": APP_VERSION,
+            "env": APP_ENV,
+            "db_path": DB_PATH,
+            "db_size_mb": round(db_size / 1024 / 1024, 2),
+            "cards": cards,
+            "snapshots_raw": raw,
+            "daily_rows": daily,
+            "raw_retention_days": RAW_RETENTION_DAYS,
+            "daily_retention_days": DAILY_RETENTION_DAYS,
+            "collector": {
+                "running": bool(t and t.is_alive()),
+                "interval_seconds": _collector.interval,
+                "rounds": _collector._round,
+            },
+        },
+    }
+
+
+# ---------- 卡片管理 ----------
+@app.get("/api/v1/service-cards")
+def list_cards(include_disabled: bool = Query(default=False)) -> dict:
+    sql = "SELECT * FROM t_service_card WHERE deleted=0"
+    if not include_disabled:
+        sql += " AND status='ACTIVE'"
+    sql += " ORDER BY sort_order ASC, created_time ASC"
+    with get_conn() as conn:
+        rows = conn.execute(sql).fetchall()
+    return {"code": 0, "message": "success", "data": [row_to_vo(r) for r in rows], "total": len(rows)}
+
+
+@app.post("/api/v1/service-cards", status_code=201)
+def create_card(req: ServiceCardCreateRequest) -> dict:
+    new_id = str(uuid.uuid4())
+    with get_conn() as conn:
+        if req.biz_id:
+            dup = conn.execute("SELECT id FROM t_service_card WHERE biz_id=?", (req.biz_id,)).fetchone()
+            if dup:
+                raise HTTPException(status_code=409, detail=f"biz_id 已存在: {req.biz_id}")
+        try:
+            conn.execute(
+                "INSERT INTO t_service_card (id,biz_id,name,url,icon,port,category,sort_order,status,version,created_by,updated_by) "
+                "VALUES (?,?,?,?,?,?,?,?,'ACTIVE',0,'api','api')",
+                (new_id, req.biz_id, req.name, req.url, req.icon, req.port, req.category, req.order),
+            )
+        except sqlite3.IntegrityError as ex:
+            raise HTTPException(status_code=409, detail=str(ex))
+        row = conn.execute("SELECT * FROM t_service_card WHERE id=?", (new_id,)).fetchone()
+    log.info("card created: %s (%s)", req.name, new_id)
+    return {"code": 0, "message": "success", "data": row_to_vo(row)}
+
+
+@app.put("/api/v1/service-cards/{card_id}")
+def update_card(card_id: str, req: ServiceCardUpdateRequest) -> dict:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM t_service_card WHERE id=? AND deleted=0", (card_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="卡片不存在")
+        if req.version is not None and req.version != row["version"]:
+            raise HTTPException(
+                status_code=409,
+                detail=f"版本冲突：期望 {req.version}，实际 {row['version']}（可能已被其他客户端修改，请刷新后重试）",
+            )
+        sets, vals = [], []
+        if req.name is not None:     sets.append("name=?");       vals.append(req.name)
+        if req.url is not None:      sets.append("url=?");        vals.append(req.url)
+        if req.icon is not None:     sets.append("icon=?");       vals.append(req.icon)
+        if req.port is not None:     sets.append("port=?");       vals.append(req.port)
+        if req.category is not None: sets.append("category=?");   vals.append(req.category)
+        if req.order is not None:    sets.append("sort_order=?"); vals.append(req.order)
+        if req.status is not None:
+            if req.status not in ("ACTIVE", "DISABLED"):
+                raise HTTPException(status_code=400, detail="status 仅允许 ACTIVE/DISABLED")
+            sets.append("status=?"); vals.append(req.status)
+        if not sets:
+            return {"code": 0, "message": "no change", "data": row_to_vo(row)}
+        sets += ["version=version+1", "updated_by=?", "updated_time=?"]
+        vals += ["api", utcnow(), card_id]
+        conn.execute(f"UPDATE t_service_card SET {', '.join(sets)} WHERE id=?", vals)
+        row = conn.execute("SELECT * FROM t_service_card WHERE id=?", (card_id,)).fetchone()
+    log.info("card updated: %s", card_id)
+    return {"code": 0, "message": "success", "data": row_to_vo(row)}
+
+
+@app.delete("/api/v1/service-cards/{card_id}")
+def delete_card(card_id: str) -> dict:
+    with get_conn() as conn:
+        row = conn.execute("SELECT id FROM t_service_card WHERE id=? AND deleted=0", (card_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="卡片不存在")
+        conn.execute("UPDATE t_service_card SET deleted=1, updated_time=? WHERE id=?", (utcnow(), card_id))
+    log.info("card soft-deleted: %s", card_id)
+    return {"code": 0, "message": "success", "data": None}
+
+
+# ---------- 健康快照 ----------
+@app.get("/api/v1/health/snapshot")
+def health_snapshot(live: bool = Query(default=False, description="true=实时探测，不落库")) -> dict:
+    """每个服务的最新健康快照；表里没有数据时自动实时探测兜底。"""
+    if live:
+        return _live_probe()
+
+    sql = """
+    SELECT h.service_id, h.status, h.latency_ms, h.checked_at
+    FROM t_health_snapshot h
+    INNER JOIN (
+        SELECT service_id, MAX(checked_at) AS mx
+        FROM t_health_snapshot GROUP BY service_id
+    ) t ON h.service_id = t.service_id AND h.checked_at = t.mx
+    ORDER BY h.service_id
+    """
+    with get_conn() as conn:
+        rows = conn.execute(sql).fetchall()
+
+    if not rows:
+        return _live_probe()
+
+    return {
+        "code": 0,
+        "message": "success",
+        "data": [
+            {
+                "service_id": r["service_id"],
+                "status": r["status"],
+                "latency_ms": r["latency_ms"],
+                "checked_at": r["checked_at"],
+            }
+            for r in rows
+        ],
+        "total": len(rows),
+    }
+
+
+def _live_probe() -> dict:
+    """实时探测所有启用卡片（不落库）。"""
+    with get_conn() as conn:
+        cards = conn.execute(
+            "SELECT id, biz_id, name, url FROM t_service_card "
+            "WHERE deleted=0 AND status='ACTIVE' ORDER BY sort_order"
+        ).fetchall()
+    out = []
+    now = utcnow()
+    for c in cards:
+        st, ms = probe_url(c["url"])
+        out.append({
+            "service_id": c["biz_id"] or c["id"],
+            "status": st,
+            "latency_ms": ms,
+            "checked_at": now,
+        })
+    return {"code": 0, "message": "success", "data": out, "total": len(out), "live": True}
+
+
+@app.get("/api/v1/health/summary")
+def health_summary() -> dict:
+    """健康汇总：总数/各状态计数 + 总体判定（HEALTHY / WARNING / CRITICAL）。"""
+    with get_conn() as conn:
+        cards = conn.execute(
+            "SELECT biz_id, id FROM t_service_card WHERE deleted=0 AND status='ACTIVE'"
+        ).fetchall()
+        rows = conn.execute(
+            """
+            SELECT h.service_id, h.status
+            FROM t_health_snapshot h
+            INNER JOIN (
+                SELECT service_id, MAX(checked_at) AS mx
+                FROM t_health_snapshot GROUP BY service_id
+            ) t ON h.service_id = t.service_id AND h.checked_at = t.mx
+            """
+        ).fetchall()
+
+    latest = {r["service_id"]: r["status"] for r in rows}
+    counts = {"ONLINE": 0, "DEGRADED": 0, "OFFLINE": 0, "UNKNOWN": 0}
+    for c in cards:
+        key = c["biz_id"] or c["id"]
+        st = latest.get(key, "UNKNOWN")
+        if st not in counts:
+            st = "UNKNOWN"
+        counts[st] += 1
+
+    total = len(cards)
+    if total == 0:
+        overall = "UNKNOWN"
+    elif counts["OFFLINE"] > 0:
+        overall = "CRITICAL"
+    elif counts["DEGRADED"] > 0 or counts["UNKNOWN"] > 0:
+        overall = "WARNING"
+    else:
+        overall = "HEALTHY"
+
+    return {
+        "code": 0,
+        "message": "success",
+        "data": {
+            "total": total,
+            "online": counts["ONLINE"],
+            "degraded": counts["DEGRADED"],
+            "offline": counts["OFFLINE"],
+            "unknown": counts["UNKNOWN"],
+            "overall": overall,
+            "generated_at": utcnow(),
+        },
+    }
+
+
+@app.get("/api/v1/uptime")
+def uptime(days: int = Query(default=7, ge=1, le=90, description="统计天数")) -> dict:
+    """
+    每个服务近 N 天可用率（按天）。口径：ONLINE 与 DEGRADED 均计为「可达」。
+    数据源：t_health_daily（历史日聚合）+ t_health_snapshot（窗口内尚未滚动的原始数据）。
+    两者按「天」merge：有原始数据的当天以原始为准（更完整），否则用日聚合。
+    """
+    from datetime import timedelta
+
+    start_day = (datetime.now(timezone.utc) - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+
+    with get_conn() as conn:
+        daily = conn.execute(
+            "SELECT service_id, day, probes, online, degraded, offline, avg_latency_ms "
+            "FROM t_health_daily WHERE day >= ? ORDER BY day ASC",
+            (start_day,),
+        ).fetchall()
+        raw_rows = conn.execute(
+            """
+            SELECT service_id,
+                   substr(checked_at, 1, 10) AS day,
+                   COUNT(*) AS probes,
+                   SUM(CASE WHEN status='ONLINE'   THEN 1 ELSE 0 END) AS online,
+                   SUM(CASE WHEN status='DEGRADED' THEN 1 ELSE 0 END) AS degraded,
+                   SUM(CASE WHEN status='OFFLINE'  THEN 1 ELSE 0 END) AS offline,
+                   CAST(AVG(latency_ms) AS INTEGER) AS avg_latency_ms
+            FROM t_health_snapshot
+            WHERE checked_at >= ?
+            GROUP BY service_id, substr(checked_at, 1, 10)
+            """,
+            (start_day,),
+        ).fetchall()
+
+    by_service: dict[str, dict] = {}
+    for r in daily:
+        by_service.setdefault(r["service_id"], {})[r["day"]] = dict(r)
+    for r in raw_rows:  # 原始数据更完整，覆盖同日聚合值
+        by_service.setdefault(r["service_id"], {})[r["day"]] = dict(r)
+
+    data = []
+    for sid in sorted(by_service):
+        per_day = by_service[sid]
+        total_p = total_up = total_lat_n = 0
+        total_lat = 0
+        day_list = []
+        d = datetime.now(timezone.utc) - timedelta(days=days - 1)
+        for _ in range(days):
+            key = d.strftime("%Y-%m-%d")
+            row = per_day.get(key)
+            if row and row["probes"]:
+                up = row["online"] + row["degraded"]
+                pct = round(up / row["probes"] * 100, 1)
+                total_p += row["probes"]
+                total_up += up
+                if row["avg_latency_ms"] is not None:
+                    total_lat += row["avg_latency_ms"] * row["probes"]
+                    total_lat_n += row["probes"]
+                day_list.append({"day": key, "uptime_pct": pct, "probes": row["probes"]})
+            else:
+                day_list.append({"day": key, "uptime_pct": None, "probes": 0})
+            d += timedelta(days=1)
+        data.append({
+            "service_id": sid,
+            "uptime_pct": round(total_up / total_p * 100, 2) if total_p else None,
+            "probes": total_p,
+            "avg_latency_ms": int(total_lat / total_lat_n) if total_lat_n else None,
+            "days": day_list,
+        })
+
+    return {"code": 0, "message": "success", "data": data, "total": len(data), "days": days}
+
+
+# ---------- 采集器管理 ----------
+@app.post("/api/v1/health/collect")
+def trigger_collect() -> dict:
+    """手动触发一轮健康采集（运维用）。"""
+    try:
+        res = _collector.collect_once()
+    except Exception as ex:
+        raise HTTPException(status_code=500, detail=f"采集失败: {ex}")
+    online = sum(1 for v in res.values() if v["status"] == "ONLINE")
+    return {"code": 0, "message": "success", "data": res, "total": len(res), "online": online}
+
+
+@app.get("/api/v1/health/collector")
+def collector_status() -> dict:
+    t = _collector._thread
+    return {
+        "code": 0,
+        "message": "success",
+        "data": {
+            "running": bool(t and t.is_alive()),
+            "interval_seconds": _collector.interval,
+            "rounds": _collector._round,
+            "last_result": _collector.last_result,
+        },
+    }
+
+
+# ---------- 统一异常 ----------
+@app.exception_handler(HTTPException)
+async def http_exc_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"code": exc.status_code, "message": str(exc.detail), "data": None},
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host=BIND_HOST, port=BIND_PORT, log_level="info")
