@@ -425,7 +425,8 @@ function buildCard(card) {
   }
   meta.appendChild(lat);
   var ts = document.createElement('span');
-  ts.textContent = h && h.checked_at ? relTime(h.checked_at) : '';
+  ts.className = 'card__time';
+  if (h && h.checked_at) { ts.dataset.ts = h.checked_at; ts.textContent = relTime(h.checked_at); }
   meta.appendChild(ts);
   el.appendChild(meta);
 
@@ -441,7 +442,8 @@ function renderGrid() {
     if (!q) return true;
     return (c.name || '').toLowerCase().indexOf(q) >= 0 ||
            (c.url || '').toLowerCase().indexOf(q) >= 0 ||
-           (c.category || '').toLowerCase().indexOf(q) >= 0;
+           (c.category || '').toLowerCase().indexOf(q) >= 0 ||
+           (c.description || '').toLowerCase().indexOf(q) >= 0;
   });
 
   if (state.freq) {
@@ -910,6 +912,15 @@ function bindEvents() {
   });
 
   setInterval(function () { if (!document.hidden) refresh(); }, REFRESH_MS);
+
+  /* 相对时间每 20s 就地刷新（不重新请求，节省盒子资源） */
+  setInterval(function () {
+    if (document.hidden) return;
+    var nodes = document.querySelectorAll('.card__time[data-ts]');
+    Array.prototype.forEach.call(nodes, function (el) {
+      el.textContent = relTime(el.getAttribute('data-ts'));
+    });
+  }, 20000);
 
   /* 离线/恢复提示（家庭网络抖动时给明确反馈） */
   window.addEventListener('offline', function () { toast('网络已断开，显示最近缓存数据', 'err'); });
