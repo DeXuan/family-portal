@@ -182,7 +182,9 @@ curl -s "$API/service-cards" | python3 -c "import json,sys; d=json.load(sys.stdi
 COLLECT2=$(curl -s -X POST "$API/health/collect")
 echo "$COLLECT2" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d['online']==d['total'] and d['total']>=10 else 1)" && ok "重启后采集全在线" || bad "重启后采集"
 VER=$(curl -s "$API/health/live" | python3 -c "import json,sys; print(json.load(sys.stdin)['version'])")
-chk "重启后版本" "$VER" "1.4.1"
+MVER=$(curl -s "$API/meta" | python3 -c "import json,sys; print(json.load(sys.stdin)['data']['version'])")
+chk "重启后 live 版本与 meta 一致" "$VER" "$MVER"
+echo "$VER" | grep -qE "^1\.[0-9]+\.[0-9]+$" && ok "版本号格式合法 ($VER)" || bad "版本号格式 ($VER)"
 
 echo "################ 汇总 ################"
 echo "PASS=$PASS FAIL=$FAIL"
