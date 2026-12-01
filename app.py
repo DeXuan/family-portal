@@ -422,11 +422,11 @@ def metrics():
         ).fetchall()
         rows = conn.execute(
             """
-            SELECT h.service_id, h.status
-            FROM t_health_snapshot h
-            INNER JOIN (
-                SELECT service_id, MAX(checked_at) AS mx FROM t_health_snapshot GROUP BY service_id
-            ) t ON h.service_id = t.service_id AND h.checked_at = t.mx
+            SELECT service_id, status FROM (
+                SELECT service_id, status,
+                       ROW_NUMBER() OVER (PARTITION BY service_id ORDER BY checked_at DESC, rowid DESC) AS rn
+                FROM t_health_snapshot
+            ) WHERE rn = 1
             """
         ).fetchall()
         raw = conn.execute("SELECT COUNT(*) FROM t_health_snapshot").fetchone()[0]
@@ -593,13 +593,12 @@ def health_snapshot(live: bool = Query(default=False, description="true=实时�
         return _live_probe()
 
     sql = """
-    SELECT h.service_id, h.status, h.latency_ms, h.checked_at
-    FROM t_health_snapshot h
-    INNER JOIN (
-        SELECT service_id, MAX(checked_at) AS mx
-        FROM t_health_snapshot GROUP BY service_id
-    ) t ON h.service_id = t.service_id AND h.checked_at = t.mx
-    ORDER BY h.service_id
+    SELECT service_id, status, latency_ms, checked_at FROM (
+        SELECT service_id, status, latency_ms, checked_at,
+               ROW_NUMBER() OVER (PARTITION BY service_id ORDER BY checked_at DESC, rowid DESC) AS rn
+        FROM t_health_snapshot
+    ) WHERE rn = 1
+    ORDER BY service_id
     """
     with get_conn() as conn:
         rows = conn.execute(sql).fetchall()
@@ -749,12 +748,11 @@ def health_summary() -> dict:
         ).fetchall()
         rows = conn.execute(
             """
-            SELECT h.service_id, h.status
-            FROM t_health_snapshot h
-            INNER JOIN (
-                SELECT service_id, MAX(checked_at) AS mx
-                FROM t_health_snapshot GROUP BY service_id
-            ) t ON h.service_id = t.service_id AND h.checked_at = t.mx
+            SELECT service_id, status FROM (
+                SELECT service_id, status,
+                       ROW_NUMBER() OVER (PARTITION BY service_id ORDER BY checked_at DESC, rowid DESC) AS rn
+                FROM t_health_snapshot
+            ) WHERE rn = 1
             """
         ).fetchall()
 

@@ -403,3 +403,27 @@ def test_metrics_endpoint(client, fake_probe):
     assert "portal_collector_rounds" in body
     assert "portal_db_size_bytes" in body
     assert "portal_alerts_sent_total" in body
+
+
+def test_snapshot_tie_break_same_second(client, db_path):
+    """回归：同一秒内两轮采集（checked_at 相同）时，最新快照必须每服务只返回一行。"""
+    import sqlite3
+
+    con = sqlite3.connect(db_path)
+    try:
+        # 同一服务、同一时间戳、两条不同状态（模拟同秒两轮）
+        con.execute(
+            "INSERT INTO t_health_snapshot (id, service_id, status, latency_ms, checked_at) VALUES (?,?,?,?,?)",
+            (str(uuid.uuid4()), "tie-test", "OFFLINE", None, "2026-12-01 10:00:00"),
+        )
+        con.execute(
+            "INSERT INTO t_health_snapshot (id, service_id, status, latency_ms, checked_at) VALUES (?,?,?,?,?)",
+            (str(uuid.uuid4()), "tie-test", "ONLINE", 8, "2026-12-01 10:00:00"),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    rows = [x for x in client.get("/api/v1/health/snapshot").json()["data"] if x["service_id"] == "tie-test"]
+    assert len(rows) == 1, f"同一服务应只返回最新一行，实际 {len(rows)} 行"
+    assert rows[0]["status"] == "ONLINE" and rows[0]["latency_ms"] == 8
