@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field, field_validator
 from health_collector import HealthCollector, probe_url, PROBE_INTERVAL, RAW_RETENTION_DAYS, DAILY_RETENTION_DAYS
 from notify import AlertNotifier
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 
 # ============================================================
 # 配置（环境变量由 systemd EnvironmentFile 注入，见 deploy/env.example）
