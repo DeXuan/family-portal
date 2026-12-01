@@ -35,8 +35,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from health_collector import HealthCollector, probe_url, PROBE_INTERVAL, RAW_RETENTION_DAYS, DAILY_RETENTION_DAYS
+from notify import AlertNotifier
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 # ============================================================
 # 配置（环境变量由 systemd EnvironmentFile 注入，见 deploy/env.example）
@@ -47,6 +48,8 @@ BIND_HOST = os.environ.get("PORTAL_BIND_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("PORTAL_BIND_PORT", "8001"))
 APP_ENV = os.environ.get("PORTAL_ENV", "prod")
 COLLECTOR_AUTOSTART = os.environ.get("PORTAL_COLLECTOR_AUTOSTART", "1") == "1"
+ALERT_URL = os.environ.get("PORTAL_ALERT_URL", "").strip()
+ALERT_REPEAT_MIN = int(os.environ.get("PORTAL_ALERT_REPEAT_MIN", "30") or 30)
 
 Path(LOG_DIR).mkdir(parents=True, exist_ok=True)
 
@@ -355,7 +358,8 @@ def row_to_vo(r: sqlite3.Row) -> dict:
 # ============================================================
 # FastAPI 应用
 # ============================================================
-_collector = HealthCollector(DB_PATH, interval=PROBE_INTERVAL)
+_notifier = AlertNotifier(ALERT_URL, repeat_minutes=ALERT_REPEAT_MIN)
+_collector = HealthCollector(DB_PATH, interval=PROBE_INTERVAL, notifier=_notifier)
 
 
 @asynccontextmanager
@@ -406,6 +410,64 @@ def health_live() -> dict:
     return {"status": "ok", "time": utcnow(), "version": APP_VERSION}
 
 
+@app.get("/api/v1/metrics")
+def metrics():
+    """Prometheus 文本格式指标（无需额外依赖，可被 Grafana/VictoriaMetrics 直接抓取）。"""
+    from fastapi import Response
+
+    with get_conn() as conn:
+        cards = conn.execute(
+            "SELECT biz_id, id, name, maintenance FROM t_service_card "
+            "WHERE deleted=0 AND status='ACTIVE' ORDER BY sort_order"
+        ).fetchall()
+        rows = conn.execute(
+            """
+            SELECT h.service_id, h.status
+            FROM t_health_snapshot h
+            INNER JOIN (
+                SELECT service_id, MAX(checked_at) AS mx FROM t_health_snapshot GROUP BY service_id
+            ) t ON h.service_id = t.service_id AND h.checked_at = t.mx
+            """
+        ).fetchall()
+        raw = conn.execute("SELECT COUNT(*) FROM t_health_snapshot").fetchone()[0]
+
+    latest = {r["service_id"]: r["status"] for r in rows}
+    value = {"ONLINE": 1, "DEGRADED": 0.5, "OFFLINE": 0, "UNKNOWN": -1, "MAINTENANCE": -2}
+
+    lines = [
+        "# HELP portal_service_status 最新探测状态：1=在线 0.5=降级 0=离线 -1=未知 -2=维护",
+        "# TYPE portal_service_status gauge",
+    ]
+    for c in cards:
+        key = c["biz_id"] or c["id"]
+        if c["maintenance"]:
+            st = "MAINTENANCE"
+        else:
+            st = latest.get(key, "UNKNOWN")
+            if st not in value:
+                st = "UNKNOWN"
+        name = (c["name"] or "").replace('"', "'")
+        lines.append(f'portal_service_status{{service="{key}",name="{name}"}} {value[st]}')
+
+    db_size = Path(DB_PATH).stat().st_size if Path(DB_PATH).exists() else 0
+    lines += [
+        "# HELP portal_collector_rounds 采集轮次",
+        "# TYPE portal_collector_rounds counter",
+        f"portal_collector_rounds {_collector._round}",
+        "# HELP portal_snapshot_rows 原始快照行数",
+        "# TYPE portal_snapshot_rows gauge",
+        f"portal_snapshot_rows {raw}",
+        "# HELP portal_db_size_bytes 数据库文件字节数",
+        "# TYPE portal_db_size_bytes gauge",
+        f"portal_db_size_bytes {db_size}",
+        "# HELP portal_alerts_sent_total 已发送告警数",
+        "# TYPE portal_alerts_sent_total counter",
+        f"portal_alerts_sent_total {_notifier.sent_count}",
+    ]
+    return Response(content="\n".join(lines) + "\n",
+                    media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
 @app.get("/api/v1/meta")
 def meta() -> dict:
     """运行元信息（运维观测：DB 体积、数据量、采集器状态）"""
@@ -433,6 +495,12 @@ def meta() -> dict:
                 "running": bool(t and t.is_alive()),
                 "interval_seconds": _collector.interval,
                 "rounds": _collector._round,
+            },
+            "alerts": {
+                "enabled": _notifier.enabled,
+                "repeat_minutes": ALERT_REPEAT_MIN,
+                "sent": _notifier.sent_count,
+                "failed": _notifier.failed_count,
             },
         },
     }

@@ -29,6 +29,8 @@
 | 卡片管理 | 页内弹窗增 / 改 / 删（软删）/ 启停；桌面端拖拽排序；乐观锁防并发覆盖 |
 | 维护模式 | 单张卡片暂停探测（重启/升级服务时不出假红色离线），卡片仍可点击 |
 | 常用优先 | 记录点击次数，一键按使用频率排序（纯本地，不上报） |
+| 离线告警 | 状态变化时推送一条（恢复也推），支持 ntfy 等任意 Webhook；**默认静默** |
+| 指标导出 | `GET /api/v1/metrics` Prometheus 文本格式，可直接接入 Grafana |
 | 搜索与分类 | `/` 聚焦搜索；分类 Chips；回车直达第一个在线结果；筛选条件跨刷新记忆 |
 | PWA | 可添加到手机主屏；离线时回退缓存壳，健康数据不缓存（Service Worker 需 HTTPS 或 localhost / 127.0.0.1） |
 | 交互反馈 | 离线 / 恢复 Toast；60s 自动刷新，回到前台立即刷新 |
@@ -83,6 +85,7 @@
 | GET | `/api/v1/health/snapshot` | 每服务最新状态（`live=true` 绕过落库实时探测） |
 | GET | `/api/v1/health/history/{service_id}?hours=24` | 近 N 小时趋势（1–168）：分桶降采样 ≤120 点，桶内取最差状态；无数据返回空列表 |
 | GET | `/api/v1/health/summary` | 状态汇总（含 `maintenance` 计数）+ 总体判定（HEALTHY/WARNING/CRITICAL） |
+| GET | `/api/v1/metrics` | Prometheus 指标（服务状态 / 采集轮次 / DB 体积 / 告警计数） |
 | GET | `/api/v1/uptime?days=7` | 每服务按天可用率（1–90 天） |
 | POST | `/api/v1/health/collect` | 手动触发一轮采集 |
 | GET | `/api/v1/health/collector` | 采集器运行状态 |
@@ -171,6 +174,8 @@ sudo systemctl start family-portal
 | `PORTAL_BIND_HOST` / `PORTAL_BIND_PORT` | `127.0.0.1` / `8001` | 仅本机监听，由 nginx 对外 |
 | `PORTAL_ENV` | `prod` | `prod` 关闭 `/docs`，`dev` 打开 |
 | `PORTAL_COLLECTOR_AUTOSTART` | `1` | 是否随进程启动采集线程（测试用 `0`） |
+| `PORTAL_ALERT_URL` | 空 | 告警接收地址（如 `https://ntfy.sh/your-topic`）；留空=完全静默 |
+| `PORTAL_ALERT_REPEAT_MIN` | `30` | 持续异常重复提醒间隔（分钟，0=只报变化） |
 | `PORTAL_API_TOKEN` | 空（不启用） | 可选。设置后 `POST/PUT/PATCH/DELETE /api/v1/*` 需携带 `Authorization: Bearer <token>` 或 `X-Portal-Token`；留空即完全无感 |
 
 ## 🔐 认证（可选）

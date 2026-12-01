@@ -85,9 +85,10 @@ def probe_url(url: str, timeout: int = PROBE_TIMEOUT) -> tuple[str, int | None]:
 class HealthCollector:
     """后台线程采集器：定时并行探测 → 写快照；每小时滚动聚合。"""
 
-    def __init__(self, db_path: str, interval: int = PROBE_INTERVAL):
+    def __init__(self, db_path: str, interval: int = PROBE_INTERVAL, notifier=None):
         self.db_path = db_path
         self.interval = interval
+        self._notifier = notifier  # 可选：AlertNotifier（留空=不告警）
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._round = 0
@@ -159,6 +160,11 @@ class HealthCollector:
             conn.commit()
 
             self.last_result = result
+            if self._notifier is not None:
+                try:
+                    self._notifier.process(result)
+                except Exception as ex:  # 告警失败绝不能影响采集
+                    log.warning("alert processing failed (non-fatal): %s", ex)
             online = sum(1 for v in result.values() if v["status"] == "ONLINE")
             log.info("health round done: %d cards, %d online", len(rows), online)
             return result

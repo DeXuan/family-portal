@@ -388,3 +388,18 @@ def test_maintenance_mode_and_description(client, fake_probe):
     assert rows[biz]["latency_ms"] == 5
 
     client.delete(f"/api/v1/service-cards/{card['id']}")
+
+
+def test_metrics_endpoint(client, fake_probe):
+    """Prometheus 指标端点：格式、服务明细、采集器计数。"""
+    fake_probe("ONLINE", 7)
+    client.post("/api/v1/health/collect")
+    r = client.get("/api/v1/metrics")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/plain")
+    body = r.text
+    assert "# TYPE portal_service_status gauge" in body
+    assert 'portal_service_status{service="' in body
+    assert "portal_collector_rounds" in body
+    assert "portal_db_size_bytes" in body
+    assert "portal_alerts_sent_total" in body
