@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-家庭服务系统 - 统一家庭门户 M1  后端主程序  (v1.1)
+家庭服务系统 - 统一家庭门户 M1  后端主程序  (v1.2)
 =================================================
 定位：家庭服务器的统一入口。卡片承载全部家庭服务，健康采集器 60s 一轮
 主动探测，门户首页实时回显在线/降级/离线状态与近 7 天可用率。
+
+v1.2 相比 v1.1 的变化：
+  * 安全：可选应用层 Token 鉴权（PORTAL_API_TOKEN），仅拦写接口，GET 仍交给反向代理
+  * API：新增 /health/history/{service_id} 趋势接口（原始快照分桶降采样，≤120 点）
 
 v1.1 相比 v1.0 的变化：
   * 数据治理：新增 t_health_daily 日聚合表；原始快照仅保留 7 天，
@@ -15,6 +19,7 @@ v1.1 相比 v1.0 的变化：
 """
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import sqlite3
@@ -26,11 +31,12 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from health_collector import HealthCollector, probe_url, PROBE_INTERVAL, RAW_RETENTION_DAYS, DAILY_RETENTION_DAYS
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # ============================================================
 # 配置（环境变量由 systemd EnvironmentFile 注入，见 deploy/env.example）
@@ -57,6 +63,27 @@ log = logging.getLogger("family-portal")
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ============================================================
+# 应用层 Token 鉴权（可选，默认关闭保持后向兼容）
+#   门禁只加在写操作上：读接口由反向代理 nginx 统一认证，写操作加应用层兜底
+# ============================================================
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+API_WRITE_PREFIX = "/api/v1/"
+
+
+def _api_token() -> str:
+    """读取 PORTAL_API_TOKEN。每次调用实时读环境变量（便于测试注入/撤销）。"""
+    return os.environ.get("PORTAL_API_TOKEN", "").strip()
+
+
+def _request_token(request: Request) -> str:
+    """提取调用方 token：优先 Authorization: Bearer，其次 X-Portal-Token。"""
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.headers.get("x-portal-token", "").strip()
 
 
 # ============================================================
@@ -211,7 +238,7 @@ def seed_cards() -> int:
         ("glance",        "Glance 信息聚合",    "http://192.168.1.93:3456", "grid",     "3456",  "导航",     55),
         ("homepage",      "Homepage 导航",      "http://192.168.1.93:3002", "home",     "3002",  "导航",     60),
         ("speedtest",     "Speedtest 测速",     "http://192.168.1.93:8282", "download", "8282",  "监控",     65),
-        ("mihomo",        "mihomo 代理",        "http://192.168.1.93:16756", "proxy",   "16756", "网络",     70),
+        ("mihomo",        "mihomo 面板",        "https://192.168.1.93/metacubexd/", "proxy", "16756", "网络",     70),
     ]
     added = 0
     with get_conn() as conn:
@@ -314,6 +341,26 @@ app = FastAPI(
     redoc_url=None,
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def api_token_guard(request: Request, call_next):
+    """
+    写接口 Token 兜底鉴权。
+    PORTAL_API_TOKEN 为空 = 不启用（后向兼容）；启用后所有 POST/PUT/PATCH/DELETE
+    /api/v1/* 必须携带 Authorization: Bearer <token> 或 X-Portal-Token: <token>。
+    GET 请求不校验（含只读存活探针 /api/v1/health/live）。
+    """
+    expected = _api_token()
+    if expected and request.method in WRITE_METHODS and request.url.path.startswith(API_WRITE_PREFIX):
+        provided = _request_token(request)
+        if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            log.warning("api token rejected: %s %s", request.method, request.url.path)
+            return JSONResponse(
+                status_code=401,
+                content={"code": 401, "message": "未授权：缺少或无效的 API Token", "data": None},
+            )
+    return await call_next(request)
 
 
 # ---------- 存活 / 元信息 ----------
@@ -489,6 +536,98 @@ def _live_probe() -> dict:
     return {"code": 0, "message": "success", "data": out, "total": len(out), "live": True}
 
 
+# 历史趋势：状态聚合优先级（桶内取最差）与降采样上限
+STATUS_RANK = {"UNKNOWN": 0, "ONLINE": 1, "DEGRADED": 2, "OFFLINE": 3}
+HISTORY_MAX_POINTS = 120
+
+
+def _resolve_service_key(service_id: str) -> str:
+    """
+    快照表 service_id 归一化：采集器写入的是 biz_id（无 biz_id 时用卡片 id）。
+    先按 biz_id 匹配卡片，再按卡片 id 反查 biz_id；找不到原样返回（服务可能已删除）。
+    """
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT biz_id, id FROM t_service_card WHERE biz_id=? OR id=? LIMIT 1",
+            (service_id, service_id),
+        ).fetchone()
+    if row is None:
+        return service_id
+    return row["biz_id"] or row["id"]
+
+
+@app.get("/api/v1/health/history/{service_id}")
+def health_history(
+    service_id: str,
+    hours: int = Query(default=24, ge=1, le=168, description="回溯小时数（1..168）"),
+) -> dict:
+    """
+    某服务近 N 小时健康趋势：原始快照按时间分桶降采样，最多返回 120 个点。
+    每点：ts（桶起始时间）、status（桶内最差状态 OFFLINE>DEGRADED>ONLINE）、
+    latency_ms（桶内平均延迟）、probes（桶内条数）。无数据返回空列表（不 404）。
+    """
+    from datetime import timedelta
+
+    sid = _resolve_service_key(service_id)
+    end_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    start_dt = end_dt - timedelta(hours=hours)
+    start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT status, latency_ms, checked_at FROM t_health_snapshot "
+            "WHERE service_id=? AND checked_at >= ? ORDER BY checked_at ASC",
+            (sid, start_str),
+        ).fetchall()
+
+    # 窗口内等分桶（相对窗口起点对齐），ceil 除法保证桶数不超过 HISTORY_MAX_POINTS
+    window_seconds = hours * 3600
+    bucket_seconds = -(-window_seconds // HISTORY_MAX_POINTS)
+    start_epoch = int(start_dt.timestamp())
+
+    buckets: dict[int, dict] = {}
+    for r in rows:
+        try:
+            ts_epoch = int(datetime.strptime(
+                r["checked_at"], "%Y-%m-%d %H:%M:%S"
+            ).replace(tzinfo=timezone.utc).timestamp())
+        except (TypeError, ValueError):
+            continue  # 脏数据跳过，不影响整体趋势
+        idx = min(HISTORY_MAX_POINTS - 1, max(0, (ts_epoch - start_epoch) // bucket_seconds))
+        b = buckets.get(idx)
+        if b is None:
+            b = buckets[idx] = {"probes": 0, "status": "UNKNOWN", "lat_sum": 0, "lat_n": 0}
+        b["probes"] += 1
+        st = r["status"] if r["status"] in STATUS_RANK else "UNKNOWN"
+        if STATUS_RANK[st] > STATUS_RANK[b["status"]]:
+            b["status"] = st
+        if r["latency_ms"] is not None:
+            b["lat_sum"] += int(r["latency_ms"])
+            b["lat_n"] += 1
+
+    data = []
+    for idx in sorted(buckets):
+        b = buckets[idx]
+        ts = datetime.fromtimestamp(
+            start_epoch + idx * bucket_seconds, tz=timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        data.append({
+            "ts": ts,
+            "status": b["status"],
+            "latency_ms": int(b["lat_sum"] / b["lat_n"]) if b["lat_n"] else None,
+            "probes": b["probes"],
+        })
+
+    return {
+        "code": 0,
+        "message": "success",
+        "data": data,
+        "total": len(data),
+        "service_id": sid,
+        "hours": hours,
+    }
+
+
 @app.get("/api/v1/health/summary")
 def health_summary() -> dict:
     """健康汇总：总数/各状态计数 + 总体判定（HEALTHY / WARNING / CRITICAL）。"""
@@ -643,6 +782,15 @@ def collector_status() -> dict:
 # ---------- 统一异常 ----------
 @app.exception_handler(HTTPException)
 async def http_exc_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"code": exc.status_code, "message": str(exc.detail), "data": None},
+    )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def starlette_http_exc_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    """兜住未匹配路由(404)/方法不允许(405)等框架层异常，保持统一响应信封。"""
     return JSONResponse(
         status_code=exc.status_code,
         content={"code": exc.status_code, "message": str(exc.detail), "data": None},

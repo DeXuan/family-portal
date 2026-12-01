@@ -1,8 +1,8 @@
 /* ==========================================================================
    家庭服务门户 v1.1 — 前端逻辑
    零依赖、零构建、原生 JS。
-   功能：卡片网格 / 健康角标 / 7 天可用率心跳条 / 搜索 / 分类筛选 /
-         卡片管理（增删改+启停）/ 深浅色主题 / 60s 自动刷新 / Toast
+   功能：卡片网格 / 健康角标 / 7 天可用率心跳条 / 搜索 / 分类筛选（记忆） /
+         卡片管理（增删改+启停+拖拽排序）/ 深浅色主题 / 60s 自动刷新 / Toast
    ========================================================================== */
 'use strict';
 
@@ -17,6 +17,9 @@ var API = {
 };
 var REFRESH_MS = 60000;
 var FETCH_TIMEOUT = 12000;
+var SEARCH_DEBOUNCE = 150;
+var LS_FILTER_CAT = 'portal-filter-cat';
+var LS_FILTER_Q = 'portal-filter-q';
 
 /* ---------------- 状态 ---------------- */
 var state = {
@@ -29,7 +32,9 @@ var state = {
   query: '',
   busy: false,
   editing: null,  // {id, version} | null
-  deleting: null
+  deleting: null,
+  cardsKey: null, // 上次 cards 序列化签名（未变则跳过 chips 重绘）
+  chipsSig: null  // 分类集合签名（分类集合未变则不重建 chips）
 };
 
 var ST_TEXT = { ONLINE: '在线', OFFLINE: '离线', DEGRADED: '降级', UNKNOWN: '未知' };
@@ -87,6 +92,13 @@ var $statTotal = $('stat-total'), $statOnline = $('stat-online'),
 var $refreshedAt = $('refreshed-at'), $version = $('version');
 var $btnRefresh = $('btn-refresh'), $btnManage = $('btn-manage'), $btnTheme = $('btn-theme');
 var $search = $('search');
+var $cardList = $('card-list');
+
+/* 拖拽状态 / 搜索防抖定时器 */
+var dragRow = null;      // 正在拖拽的 .mrow
+var dragOverRow = null;  // 当前指示线所在的 .mrow
+var searchTimer = null;
+var lastFocused = null;  // 弹窗打开前的焦点元素，关闭后归还
 
 /* ---------------- 工具 ---------------- */
 function relTime(s) {
@@ -120,6 +132,36 @@ function rewriteUrlHost(url) {
     var port = (u.port && u.port !== '80' && u.port !== '443') ? ':' + u.port : '';
     return u.protocol + '//' + lh + port + u.pathname + u.search + u.hash;
   } catch (e) { return url; }
+}
+
+/* ---------------- 筛选持久化（localStorage） ---------------- */
+function saveFilters() {
+  try {
+    localStorage.setItem(LS_FILTER_CAT, state.category);
+    localStorage.setItem(LS_FILTER_Q, state.query);
+  } catch (e) {}
+}
+function loadFilters() {
+  try {
+    var cat = localStorage.getItem(LS_FILTER_CAT);
+    var q = localStorage.getItem(LS_FILTER_Q);
+    if (cat) state.category = cat;
+    if (q) {
+      state.query = q;
+      $search.value = q;  // 恢复搜索词但不自动聚焦
+    }
+  } catch (e) {}
+}
+/* 分类已不存在时回退「全部」，返回是否发生了回退 */
+function fallbackCategory() {
+  if (state.category === '__ALL__') return false;
+  var exists = state.cards.some(function (c) {
+    return ((c.category || '').trim() || '其他') === state.category;
+  });
+  if (exists) return false;
+  state.category = '__ALL__';
+  saveFilters();
+  return true;
 }
 
 /* 带超时的 JSON 请求 */
@@ -191,11 +233,24 @@ function paintChips() {
     return counts[b] - counts[a] || a.localeCompare(b, 'zh-Hans-CN');
   });
 
+  /* 分类集合（含数量）未变时只同步选中态，避免无谓的 DOM 重建 */
+  var sig = state.cards.length + '#' + cats.map(function (k) {
+    return k + ':' + counts[k];
+  }).join('|');
+  if (sig === state.chipsSig && $chips.firstChild) {
+    Array.prototype.forEach.call($chips.children, function (b) {
+      b.setAttribute('aria-pressed', String(b.getAttribute('data-cat') === state.category));
+    });
+    return;
+  }
+  state.chipsSig = sig;
+
   var frag = document.createDocumentFragment();
   function addChip(key, label, count) {
     var b = document.createElement('button');
     b.type = 'button';
     b.className = 'chip';
+    b.setAttribute('data-cat', key);
     b.setAttribute('aria-pressed', String(state.category === key));
     b.textContent = label;
     if (count != null) {
@@ -204,7 +259,7 @@ function paintChips() {
       c.textContent = count;
       b.appendChild(c);
     }
-    b.addEventListener('click', function () { state.category = key; paintChips(); renderGrid(); });
+    b.addEventListener('click', function () { state.category = key; saveFilters(); paintChips(); renderGrid(); });
     frag.appendChild(b);
   }
   addChip('__ALL__', '全部', state.cards.length);
@@ -393,7 +448,14 @@ function refresh() {
 
     state.summary = (res[2] && res[2].data) || null;
     paintSummary(state.summary);
-    paintChips();
+
+    /* cards 未变则跳过 chips 重绘，减少 DOM 抖动（角标 / uptime / 延迟仍由 renderGrid 更新） */
+    var cardsKey = JSON.stringify(state.cards);
+    var catFixed = fallbackCategory();
+    if (cardsKey !== state.cardsKey || catFixed) {
+      state.cardsKey = cardsKey;
+      paintChips();
+    }
     renderGrid();
     $refreshedAt.textContent = '更新于 ' + nowText();
   }).catch(function (err) {
@@ -411,9 +473,69 @@ function refresh() {
 }
 
 /* ---------------- 管理弹窗 ---------------- */
-function openModal(id) { $(id).hidden = false; document.body.style.overflow = 'hidden'; }
-function closeModal(id) { $(id).hidden = true; document.body.style.overflow = ''; }
+function anyModalOpen() {
+  return !$('modal-manage').hidden || !$('modal-confirm').hidden;
+}
+
+/* 可聚焦元素列表（过滤隐藏项） */
+function focusables(root) {
+  var sel = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), ' +
+            'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.prototype.filter.call(root.querySelectorAll(sel), function (el) {
+    return el.offsetParent !== null || el === document.activeElement;
+  });
+}
+
+function openModal(id) {
+  if (!anyModalOpen()) lastFocused = document.activeElement;
+  var m = $(id);
+  m.hidden = false;
+  document.body.style.overflow = 'hidden';
+  /* 初始焦点移入弹窗容器，配合 focus trap 让 Tab 只在弹窗内循环 */
+  var panel = m.querySelector('.modal__panel');
+  if (panel && !panel.contains(document.activeElement)) panel.focus();
+}
+
+function closeModal(id) {
+  $(id).hidden = true;
+  if (anyModalOpen()) {
+    /* 还有其他弹窗叠着：焦点交给最上层弹窗，不恢复页面滚动 */
+    var top = !$('modal-confirm').hidden ? $('modal-confirm') : $('modal-manage');
+    var topPanel = top.querySelector('.modal__panel');
+    if (topPanel && !topPanel.contains(document.activeElement)) topPanel.focus();
+    return;
+  }
+  document.body.style.overflow = '';
+  if (lastFocused && document.contains(lastFocused) && typeof lastFocused.focus === 'function') {
+    lastFocused.focus();  // 焦点归还给打开弹窗的触发元素
+  }
+  lastFocused = null;
+}
+
 function closeAllModals() { closeModal('modal-manage'); closeModal('modal-confirm'); }
+
+/* Tab 焦点限制在弹窗内（首尾循环） */
+function trapFocus(ev) {
+  var panel = null;
+  if (!$('modal-confirm').hidden) panel = $('modal-confirm').querySelector('.modal__panel');
+  else if (!$('modal-manage').hidden) panel = $('modal-manage').querySelector('.modal__panel');
+  if (!panel) return;
+  var list = focusables(panel);
+  if (!list.length) return;
+  var first = list[0], last = list[list.length - 1];
+  if (document.activeElement === panel || !panel.contains(document.activeElement)) {
+    ev.preventDefault();
+    (ev.shiftKey ? last : first).focus();
+    return;
+  }
+  if (ev.shiftKey && document.activeElement === first) {
+    ev.preventDefault();
+    last.focus();
+  } else if (!ev.shiftKey && document.activeElement === last) {
+    ev.preventDefault();
+    first.focus();
+  }
+}
 
 function fillIconSelect() {
   var sel = $('f-icon');
@@ -463,6 +585,8 @@ function renderManageList() {
   all.forEach(function (c) {
     var li = document.createElement('li');
     li.className = 'mrow';
+    li.setAttribute('draggable', 'true');
+    li.setAttribute('data-id', String(c.id));
     li.innerHTML =
       '<div class="mrow__icon">' + iconSvg(c.icon) + '</div>' +
       '<div class="mrow__main">' +
@@ -481,6 +605,21 @@ function renderManageList() {
         '<button class="iconbtn" type="button" data-act="del" title="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/></svg></button>' +
       '</div>';
 
+    /* 拖拽排序：仅桌面端 HTML5 drag 生效，不影响行内按钮点击 */
+    li.addEventListener('dragstart', function (ev) {
+      dragRow = li;
+      li.classList.add('mrow--dragging');
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = 'move';
+        try { ev.dataTransfer.setData('text/plain', String(c.id)); } catch (e) {}
+      }
+    });
+    li.addEventListener('dragend', function () {
+      li.classList.remove('mrow--dragging');
+      clearDragMarks();
+      dragRow = null;
+    });
+
     li.querySelector('[data-act="edit"]').addEventListener('click', function () { startEdit(c); });
     li.querySelector('[data-act="toggle"]').addEventListener('click', function () {
       var next = c.status === 'DISABLED' ? 'ACTIVE' : 'DISABLED';
@@ -498,6 +637,84 @@ function renderManageList() {
       openModal('modal-confirm');
     });
     ul.appendChild(li);
+  });
+}
+
+/* ---------------- 管理列表：拖拽排序 ---------------- */
+function clearDragMarks() {
+  Array.prototype.forEach.call($cardList.querySelectorAll('.mrow--over'), function (el) {
+    el.classList.remove('mrow--over', 'mrow--over-below');
+  });
+  dragOverRow = null;
+}
+
+function onListDragOver(ev) {
+  if (!dragRow) return;
+  ev.preventDefault();
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+  var li = ev.target && ev.target.closest ? ev.target.closest('.mrow') : null;
+  if (li === dragRow) li = null;
+  if (!li) return;  // 指针落在行间空隙：保留上一次的插入指示线
+  var rect = li.getBoundingClientRect();
+  var below = (ev.clientY - rect.top) > rect.height / 2;
+  if (li !== dragOverRow) {
+    clearDragMarks();
+    dragOverRow = li;
+    li.classList.add('mrow--over');
+  }
+  li.classList.toggle('mrow--over-below', below);
+}
+
+function onListDrop(ev) {
+  if (!dragRow) return;
+  ev.preventDefault();
+  var target = ev.target && ev.target.closest ? ev.target.closest('.mrow') : null;
+  if (target === dragRow && !dragOverRow) { clearDragMarks(); return; }  // 原地放下，不改顺序
+  var li = target === dragRow ? dragOverRow : target;
+  if (!li) li = dragOverRow;  // 落在空隙时按上一次指示的行插入
+  var before = null;
+  if (li) {
+    var rect = li.getBoundingClientRect();
+    var below = (ev.clientY - rect.top) > rect.height / 2;
+    before = below ? li.nextElementSibling : li;
+  }
+  if (before === dragRow) before = dragRow.nextElementSibling;
+  $cardList.insertBefore(dragRow, before);  // before 为 null 时追加到末尾
+  clearDragMarks();
+  persistOrder();
+}
+
+/* 拖拽结束后按 10,20,30… 重排 order，仅对变化的卡片逐个 PUT（带各自 version 乐观锁） */
+function persistOrder() {
+  var byId = {};
+  state.cardsAll.forEach(function (c) { byId[String(c.id)] = c; });
+
+  var tasks = [];
+  Array.prototype.forEach.call($cardList.querySelectorAll('.mrow'), function (li, i) {
+    var c = byId[li.getAttribute('data-id')];
+    if (!c) return;
+    var next = (i + 1) * 10;
+    if (Number(c.order) !== next) tasks.push({ id: c.id, version: c.version, order: next });
+  });
+  if (!tasks.length) return;
+
+  var chain = Promise.resolve();
+  tasks.forEach(function (t) {
+    chain = chain.then(function () {
+      return api(API.cards + '/' + t.id, {
+        method: 'PUT',
+        body: JSON.stringify({ order: t.order, version: t.version })
+      });
+    });
+  });
+
+  chain.then(function () {
+    toast('排序已保存', 'ok');
+    return reloadAll();
+  }).catch(function (e) {
+    if (e && e.status === 409) toast('排序冲突，已刷新', 'err');
+    else toast('排序保存失败：' + ((e && e.message) || '未知错误'), 'err');
+    reloadAll();  // 失败回滚：重新拉取真实顺序
   });
 }
 
@@ -575,20 +792,38 @@ function bindEvents() {
     el.addEventListener('click', function () { closeModal('modal-' + el.getAttribute('data-close')); });
   });
 
-  /* 搜索 */
+  /* 搜索（150ms 防抖，避免每次按键全量重绘） */
   $search.addEventListener('input', function () {
     state.query = $search.value;
-    renderGrid();
+    saveFilters();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () { renderGrid(); }, SEARCH_DEBOUNCE);
+  });
+
+  /* 管理列表拖拽排序（列表级监听，行内只负责标记状态） */
+  $cardList.addEventListener('dragover', onListDragOver);
+  $cardList.addEventListener('drop', onListDrop);
+  $cardList.addEventListener('dragleave', function (ev) {
+    if (!dragRow) return;
+    if (!ev.relatedTarget || !$cardList.contains(ev.relatedTarget)) clearDragMarks();
   });
 
   document.addEventListener('keydown', function (ev) {
-    if (ev.key === '/' && document.activeElement !== $search) {
+    if (ev.key === 'Tab') { trapFocus(ev); return; }
+    if (ev.key === '/' && !anyModalOpen() && document.activeElement !== $search) {
       ev.preventDefault();
       $search.focus();
       $search.select();
+    } else if (ev.key === 'Enter' && document.activeElement === $search) {
+      /* 回车直达：打开当前筛选结果中的第一个卡片 */
+      var first = $grid.querySelector('a.card');
+      if (first) { ev.preventDefault(); first.click(); }
     } else if (ev.key === 'Escape') {
       if (!$('modal-manage').hidden || !$('modal-confirm').hidden) { closeAllModals(); }
-      else if (document.activeElement === $search) { $search.value = ''; state.query = ''; renderGrid(); $search.blur(); }
+      else if (document.activeElement === $search) {
+        $search.value = ''; state.query = ''; clearTimeout(searchTimer); saveFilters();
+        renderGrid(); $search.blur();
+      }
     }
   });
 
@@ -607,9 +842,22 @@ function bindEvents() {
   });
 
   setInterval(function () { if (!document.hidden) refresh(); }, REFRESH_MS);
+
+  /* 离线/恢复提示（家庭网络抖动时给明确反馈） */
+  window.addEventListener('offline', function () { toast('网络已断开，显示最近缓存数据', 'err'); });
+  window.addEventListener('online', function () { toast('网络已恢复', 'ok'); });
 }
 
 /* ---------------- 启动 ---------------- */
+function registerServiceWorker() {
+  /* PWA：仅 https / localhost 环境注册；失败静默（不影响页面功能） */
+  if (!('serviceWorker' in navigator)) return;
+  if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') return;
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register('./sw.js').catch(function () {});
+  });
+}
+
 function initTheme() {
   var saved = null;
   try { saved = localStorage.getItem('portal-theme'); } catch (e) {}
@@ -618,6 +866,8 @@ function initTheme() {
 
 function init() {
   initTheme();
+  registerServiceWorker();
+  loadFilters();  // 恢复上次的分类 / 搜索词（不自动聚焦搜索框）
   bindEvents();
   api(API.meta).then(function (res) {
     if (res && res.data && res.data.version) $version.textContent = 'v' + res.data.version;

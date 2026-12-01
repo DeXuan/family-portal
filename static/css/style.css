@@ -385,6 +385,7 @@ a.card:hover .card__icon { transform: scale(1.06); }
   animation: pop .18s ease;
 }
 .modal__panel--sm { width: min(420px, 100%); }
+.modal__panel:focus { outline: none; }
 @keyframes pop { from { transform: scale(.96) translateY(6px); opacity: 0; } }
 .modal__head {
   display: flex; align-items: center; justify-content: space-between;
@@ -461,6 +462,40 @@ a.card:hover .card__icon { transform: scale(1.06); }
 .mrow__actions { display: flex; gap: 6px; flex: 0 0 auto; }
 .mrow__actions .iconbtn { width: 32px; height: 32px; border-radius: 9px; box-shadow: none; }
 .mrow__actions .iconbtn svg { width: 15px; height: 15px; }
+
+/* 拖拽排序（仅桌面端可用，触摸端沿用表单里改排序数字） */
+.mrow::before {
+  content: "⠿";
+  display: none;
+  flex: 0 0 auto;
+  color: var(--text-3);
+  font-size: 15px;
+  line-height: 1;
+  margin-left: -4px;
+  cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .mrow[draggable="true"] { cursor: grab; }
+  .mrow[draggable="true"]::before { display: block; }
+}
+.mrow--dragging { opacity: .45; }
+.mrow--over { position: relative; }
+.mrow--over::after {
+  content: "";
+  position: absolute;
+  left: 6px; right: 6px; top: -5px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  pointer-events: none;
+}
+.mrow--over.mrow--over-below::after { top: auto; bottom: -5px; }
+
+/* 列表标题旁的拖拽提示小字 */
+.manage-list__hint { margin-left: 8px; font-size: 11.5px; font-weight: 400; color: var(--text-3); }
 
 /* Toast */
 .toasts {

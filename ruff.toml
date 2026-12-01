@@ -1,0 +1,44 @@
+# Ruff 配置 —— 家庭服务门户
+# ---------------------------------------------------------------------------
+# 设计原则：
+#   1. 只启用「一定是 bug」的规则（语法错误 / 未定义名 / 重复定义 / 未使用导入），
+#      不做全量风格整改——app.py 等业务文件由其他并行分支维护，本分支不动。
+#   2. 规则显式 select，不依赖 ruff 默认集演进，保证 CI 长期稳定通过。
+#   3. 现有代码的已知遗留问题用 per-file-ignores 精确豁免，并注明原因；
+#      后续业务代码整改完成后可逐条移除。
+#
+# 后续演进建议（需配合代码整改，不要一次性全开）：
+#   [lint] ignore 追加 E501（或依赖 line-length=110）/ W291 / W293，
+#   再逐步引入 E、W、I；B（bugbear）与 UP（pyupgrade）建议最后引入。
+# ---------------------------------------------------------------------------
+
+target-version = "py311"
+line-length = 110
+
+exclude = [
+    ".git",
+    ".pytest_cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "static",   # 前端资源（无 .py）
+    "deploy",   # shell / conf 部署文件
+    "docs",
+]
+
+[lint]
+# E9  : 语法错误（SyntaxError / IOError）
+# F63 : 可疑比较（assert 元组、is 字面量、if 元组等）
+# F7  : 语法级错误（break/continue/return 在函数外、except 顺序错误等）
+# F82 : 未定义名称（F821/F822/F823）——运行时会 NameError 的真错误
+# F811: 重复定义（同名函数/导入被覆盖）
+# F401: 导入但未使用（死依赖；可用于发现拼写错误的导入）
+select = ["E9", "F63", "F7", "F82", "F811", "F401"]
+
+[lint.per-file-ignores]
+# health_collector.py 顶部遗留未使用的 `from pathlib import Path`；
+# 该文件由其他分支维护，本分支不改业务代码，先按文件豁免 F401。
+"health_collector.py" = ["F401"]
+# tests/test_collector.py 中 `import app as portal_app` 为既有未使用导入
+# （测试由其他分支维护，禁改），先豁免 F401。
+"tests/test_collector.py" = ["F401"]

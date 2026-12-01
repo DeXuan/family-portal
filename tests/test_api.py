@@ -211,3 +211,135 @@ def test_uptime_endpoint(client, db_path):
 def test_uptime_days_validation(client):
     assert client.get("/api/v1/uptime?days=0").status_code == 422
     assert client.get("/api/v1/uptime?days=91").status_code == 422
+
+
+# ---------- v1.2：历史趋势 / 可选 Token 鉴权 ----------
+
+
+def test_history_empty(client):
+    """不存在的 service_id：返回空列表，不是 404。"""
+    r = client.get("/api/v1/health/history/not-exist-svc")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["code"] == 0
+    assert body["data"] == []
+    assert body["total"] == 0
+    assert body["service_id"] == "not-exist-svc"
+    assert body["hours"] == 24
+
+
+def test_history_with_data(client, db_path):
+    """分桶降采样：最差状态优先、平均延迟只算有效值、点数 ≤120。"""
+    now = datetime.now(timezone.utc)
+    sid = "history-test-svc"
+    dense_sid = "history-dense-svc"
+    ts_now = _utc(now)
+    ts_old = _utc(now - timedelta(hours=2))
+
+    conn = sqlite3.connect(db_path)
+    try:
+        # 同一桶：2 ONLINE + 1 OFFLINE → 最差 OFFLINE；平均延迟 (10+20)/2=15
+        conn.executemany(
+            "INSERT INTO t_health_snapshot (id, service_id, status, latency_ms, checked_at) "
+            "VALUES (?,?,?,?,?)",
+            [
+                (str(uuid.uuid4()), sid, "ONLINE", 10, ts_now),
+                (str(uuid.uuid4()), sid, "ONLINE", 20, ts_now),
+                (str(uuid.uuid4()), sid, "OFFLINE", None, ts_now),
+                (str(uuid.uuid4()), sid, "ONLINE", 100, ts_old),
+                (str(uuid.uuid4()), sid, "ONLINE", 100, ts_old),
+            ],
+        )
+        # 密集序列：近 23 小时每 7 分钟一条，共 190 条 → 验证降采样点数上限
+        base = now - timedelta(hours=23)
+        conn.executemany(
+            "INSERT INTO t_health_snapshot (id, service_id, status, latency_ms, checked_at) "
+            "VALUES (?,?,?,?,?)",
+            [
+                (str(uuid.uuid4()), dense_sid, "ONLINE", 30, _utc(base + timedelta(minutes=7 * i)))
+                for i in range(190)
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    r = client.get(f"/api/v1/health/history/{sid}?hours=24")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["code"] == 0
+    assert body["service_id"] == sid
+    assert body["hours"] == 24
+    assert body["total"] == len(body["data"])
+    assert 0 < body["total"] <= 120
+
+    # 桶内取最差状态：ONLINE 混 OFFLINE → OFFLINE，延迟只平均非空值
+    mixed = [p for p in body["data"] if p["probes"] == 3]
+    assert len(mixed) == 1
+    assert mixed[0]["status"] == "OFFLINE"
+    assert mixed[0]["latency_ms"] == 15
+
+    old = [p for p in body["data"] if p["probes"] == 2]
+    assert len(old) == 1
+    assert old[0]["status"] == "ONLINE"
+    assert old[0]["latency_ms"] == 100
+
+    for p in body["data"]:
+        datetime.strptime(p["ts"], "%Y-%m-%d %H:%M:%S")   # ts 格式合法
+        assert p["status"] in ("ONLINE", "DEGRADED", "OFFLINE", "UNKNOWN")
+
+    # 密集序列：190 条原始快照必须被压到 ≤120 个桶，且 probes 总数守恒
+    dense = client.get(f"/api/v1/health/history/{dense_sid}?hours=24").json()
+    assert 0 < dense["total"] <= 120
+    assert sum(p["probes"] for p in dense["data"]) == 190
+    assert all(p["status"] == "ONLINE" and p["latency_ms"] == 30 for p in dense["data"])
+
+
+def test_history_hours_validation(client):
+    assert client.get("/api/v1/health/history/whatever?hours=0").status_code == 422
+    assert client.get("/api/v1/health/history/whatever?hours=169").status_code == 422
+
+
+def test_api_token_required(client, monkeypatch):
+    """PORTAL_API_TOKEN 启用后仅拦写接口；未启用时保持后向兼容。"""
+    monkeypatch.setenv("PORTAL_API_TOKEN", "secret123")
+    payload = {"name": "Token 保护服务", "url": "http://192.168.1.98:9001"}
+
+    # 缺少 token → 401 + 统一错误体
+    r = client.post("/api/v1/service-cards", json=payload)
+    assert r.status_code == 401
+    assert r.json() == {
+        "code": 401,
+        "message": "未授权：缺少或无效的 API Token",
+        "data": None,
+    }
+
+    # 错误 token → 401
+    r = client.post("/api/v1/service-cards", json=payload,
+                    headers={"Authorization": "Bearer wrong-token"})
+    assert r.status_code == 401
+
+    # 正确 token → 201
+    payload["biz_id"] = "token-test-" + uuid.uuid4().hex[:8]
+    r = client.post("/api/v1/service-cards", json=payload,
+                    headers={"Authorization": "Bearer secret123"})
+    assert r.status_code == 201, r.text
+    cid = r.json()["data"]["id"]
+
+    # DELETE 同样受保护；X-Portal-Token 与 Bearer 等价
+    assert client.delete(f"/api/v1/service-cards/{cid}").status_code == 401
+    r = client.delete(f"/api/v1/service-cards/{cid}",
+                      headers={"X-Portal-Token": "secret123"})
+    assert r.status_code == 200
+
+    # GET 不受影响（含只读存活探针）
+    assert client.get("/api/v1/service-cards").status_code == 200
+    assert client.get("/api/v1/health/live").status_code == 200
+
+    # 撤销 token → 写接口恢复可用（后向兼容）
+    monkeypatch.delenv("PORTAL_API_TOKEN")
+    r = client.post("/api/v1/service-cards", json={
+        "name": "无 Token 服务", "url": "http://192.168.1.98:9002",
+        "biz_id": "no-token-" + uuid.uuid4().hex[:8],
+    })
+    assert r.status_code == 201, r.text
